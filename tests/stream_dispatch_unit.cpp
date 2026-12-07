@@ -1620,9 +1620,8 @@ void test_begin_transcript_style() {
         nullptr,
         nullptr,
         nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
+        nullptr,  // run_batch
+        nullptr,  // stream_validate
         capture_stream_begin,
         fake_stream_feed,
         fake_stream_finalize,
