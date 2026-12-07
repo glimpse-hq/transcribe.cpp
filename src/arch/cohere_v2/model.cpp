@@ -506,6 +506,16 @@ transcribe_status init_context(transcribe_model *                model,
             coreml_encoder_free(s->coreml_encoder);
             s->coreml_encoder = nullptr;
         }
+        // Long-form pieces past the first skip INVALID_ARG as too short, so an encoder too small for one would drop it.
+        const int piece_frames =
+            static_cast<int>(hp.chunk_max_audio_clip_s * static_cast<float>(hp.fe_sample_rate)) / hp.fe_hop_length + 1;
+        if (s->coreml_encoder != nullptr && coreml_encoder_capacity(s->coreml_encoder) < piece_frames) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                    "%s Core ML: capacity %d mel frames is below a %d-frame long-form piece", kTag,
+                    coreml_encoder_capacity(s->coreml_encoder), piece_frames);
+            coreml_encoder_free(s->coreml_encoder);
+            s->coreml_encoder = nullptr;
+        }
         if (s->coreml_encoder == nullptr) {
             return TRANSCRIBE_ERR_INVALID_ARG;
         }
