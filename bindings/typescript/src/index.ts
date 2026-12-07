@@ -70,6 +70,7 @@ import type {
   Token,
   Transcript,
   TranscribeOptions,
+  TranscriptStyle,
   TranscriptionResult,
   VadFeedOptions,
   VadInfo,
