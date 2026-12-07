@@ -91,6 +91,17 @@ NORM = [
     "frontend.window",                      # window frontend buffer
     "blk.1.tdnn1.bn.scale",                 # ecapa_tdnn folded BN affine (.bn.)
     "blk.1.res2.0.conv.bias",               # ecapa_tdnn conv bias (.bias)
+    "ts.ctc.weight",                        # cohere_v2 CTC word-timestamp head (2-D)
+    "ts.boundary.enc_proj.weight",          # cohere_v2 boundary head projection
+    "ts.boundary.subframe_emb",             # cohere_v2 boundary head sub-frame table
+    "ts.boundary.mel_proj.weight",          # cohere_v2 boundary head k=5 conv
+    "ts.boundary.blocks.0.conv.weight",     # cohere_v2 boundary head dilated conv (not Conv)
+    "ts.boundary.blocks.0.pw.weight",       # cohere_v2 boundary head pointwise
+    "ts.boundary.blocks.0.norm.weight",     # cohere_v2 boundary head GroupNorm
+    "ts.boundary.classifier.weight",        # cohere_v2 boundary head classifier
+    "enc.blocks.3.attn.q_norm.weight",      # cohere_v2 encoder per-head q_norm
+    "dec.blocks.0.self_attn.k_norm.weight", # cohere_v2 decoder per-head k_norm
+    "enc.final_norm.weight",                # cohere_v2 encoder output RMSNorm
 ]
 
 # Conv bucket: 2D / depthwise / 1x1 pointwise conv kernels. The loader has no
@@ -143,6 +154,13 @@ LINEAR = [
     "blk.1.tdnn1.weight",                   # ecapa_tdnn 1x1 TDNN (a matmul operand)
     "asp.attn.weight",                      # ecapa_tdnn ASP attention 1x1 (NOT .conv.)
     "cls.out.weight",                       # ecapa_tdnn classifier head
+    "enc.blocks.3.ff1.down_proj.weight",    # cohere_v2 SwiGLU down_proj (Linear; the _M one-step bump is a
+                                            # preset rule in resolve_target_type, scoped by general.architecture)
+    "dec.blocks.0.ffn.down_proj.weight",    # cohere_v2 decoder SwiGLU down_proj (same bump)
+    "enc.blocks.3.ff2.gate_proj.weight",    # cohere_v2 SwiGLU gate
+    "dec.blocks.0.ffn.up_proj.weight",      # cohere_v2 decoder SwiGLU up
+    "dec.blocks.0.cross_attn.out.weight",   # cohere_v2 cross-attention output
+    "enc_dec_proj.weight",                  # cohere_v2 encoder bridge
 ]
 
 # KNOWN DRIFT — policy.cpp::classify_tensor places these in the Norm (F32) or

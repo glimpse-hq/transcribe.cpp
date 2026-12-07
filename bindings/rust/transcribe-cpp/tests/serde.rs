@@ -64,6 +64,7 @@ fn plain_data_types_are_serializable() {
     assert_serde::<Pnc>();
     assert_serde::<Itn>();
     assert_serde::<Diarize>();
+    assert_serde::<TranscriptStyle>();
     assert_serde::<Backend>();
     assert_serde::<Feature>();
     assert_serde::<CommitPolicy>();

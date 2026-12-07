@@ -221,3 +221,10 @@ def pnc_model_path() -> Path:
 def itn_model_path() -> Path:
     """SenseVoice model whose generic ITN parameter changes text normalization."""
     return _family_model("TRANSCRIBE_SMOKE_ITN_MODEL", ITN_MODEL)
+
+
+@pytest.fixture(scope="session")
+def style_model_path() -> Path:
+    """Cohere Transcribe 2 model whose generic transcript_style parameter
+    selects the verbatim or clean prompt."""
+    return _family_model("TRANSCRIBE_SMOKE_STYLE_MODEL", STYLE_MODEL)
