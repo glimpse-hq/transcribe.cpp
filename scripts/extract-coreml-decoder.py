@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["gguf>=0.17"]
 # ///
-"""Extract the decoder of a Parakeet TDT V3, Qwen3-ASR or Whisper GGUF for use with its Core ML encoder."""
+"""Extract the decoder of a Parakeet TDT V3, Qwen3-ASR, Whisper or Cohere Transcribe 2 GGUF for use with its Core ML encoder."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -21,6 +21,8 @@ def extract(source: Path, output: Path):
         decoder_prefixes = ("pred.", "joint.")
     elif arch in ("qwen3_asr", "whisper"):
         decoder_prefixes = ("dec.", "frontend.")
+    elif arch == "cohere_v2":
+        decoder_prefixes = ("dec.", "frontend.", "ts.", "enc_dec_proj.")
     else:
         raise ValueError(f"Unsupported architecture: {arch}")
     if not any(t.name.startswith("enc.") for t in reader.tensors):

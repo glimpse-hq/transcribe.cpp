@@ -25,7 +25,7 @@ use crate::result::{
     owned_opt_str, owned_str, Segment, SpeakerSegment, Timings, Token, Transcript, Word,
 };
 use crate::streaming::{build_stream_params, StreamOptions, StreamText, StreamUpdate};
-use crate::types::{Diarize, Itn, Pnc, StreamState, Task, TimestampKind};
+use crate::types::{Diarize, Itn, Pnc, StreamState, Task, TimestampKind, TranscriptStyle};
 
 /// Per-run parameters.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +40,8 @@ pub struct RunOptions {
     pub pnc: Pnc,
     pub itn: Itn,
     pub diarize: Diarize,
+    /// Verbatim or clean transcript (`Feature::TranscriptStyle`).
+    pub transcript_style: TranscriptStyle,
     /// Source language hint (ISO code), or `None` to autodetect.
     pub language: Option<String>,
     /// Target language for translation, or `None`.
@@ -71,6 +73,7 @@ impl Default for RunOptions {
             pnc: Pnc::Default,
             itn: Itn::Default,
             diarize: Diarize::Default,
+            transcript_style: TranscriptStyle::Default,
             language: None,
             target_language: None,
             keep_special_tags: false,
@@ -458,6 +461,8 @@ fn build_run_params(o: &RunOptions) -> Result<RunParamsBundle> {
     params.pnc = o.pnc.to_raw();
     params.itn = o.itn.to_raw();
     params.diarize = o.diarize.to_raw();
+    params.transcript_style = o.transcript_style.to_raw();
+    params.transcript_style = o.transcript_style.to_raw();
     params.keep_special_tags = o.keep_special_tags;
     params.spec_k_drafts = o.spec_k_drafts;
 

@@ -69,6 +69,9 @@ LANGID_MODEL = (
 )
 PNC_MODEL = REPO / "models/canary-180m-flash/canary-180m-flash-Q8_0.gguf"
 ITN_MODEL = REPO / "models/SenseVoiceSmall/SenseVoiceSmall-Q8_0.gguf"
+STYLE_MODEL = (
+    REPO / "models/cohere-transcribe-2.0-nano/cohere-transcribe-2.0-nano-BF16.gguf"
+)
 
 
 def load_wav(path: Path) -> "array.array":
@@ -221,3 +224,10 @@ def pnc_model_path() -> Path:
 def itn_model_path() -> Path:
     """SenseVoice model whose generic ITN parameter changes text normalization."""
     return _family_model("TRANSCRIBE_SMOKE_ITN_MODEL", ITN_MODEL)
+
+
+@pytest.fixture(scope="session")
+def style_model_path() -> Path:
+    """Cohere Transcribe 2 model whose generic transcript_style parameter
+    selects the verbatim or clean prompt."""
+    return _family_model("TRANSCRIBE_SMOKE_STYLE_MODEL", STYLE_MODEL)
