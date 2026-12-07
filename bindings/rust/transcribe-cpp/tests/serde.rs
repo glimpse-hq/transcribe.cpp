@@ -10,8 +10,8 @@ use transcribe_cpp::{
     ParakeetBufferedStreamOptions, ParakeetStreamOptions, Pnc, Role, Roles, RunExtension,
     RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions, SortformerPreset,
     SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate, Task,
-    TimestampKind, Timings, Token, Transcript, VadInfo, VadOptions, VadResult, VadSegment,
-    VadSessionOptions, VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
+    TimestampKind, Timings, Token, Transcript, TranscriptStyle, VadInfo, VadOptions, VadResult,
+    VadSegment, VadSessionOptions, VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
 };
 
 fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
