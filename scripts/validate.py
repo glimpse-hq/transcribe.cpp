@@ -921,8 +921,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     word_results: list[dict[str, Any]] = []
     cmd_log: list[dict[str, Any]] = []
 
+    only = set(getattr(args, "case", None) or [])
     for case in cases:
-        case_name = case_audio(case)
+        case_name = case_id(case)
+        if only and case_name not in only:
+            continue
+        if skip_diagnostic(args, case, case_name):
+            continue
         cpp_dir = repo / "build" / "validate" / args.family / variant / case_name / "cpp"
         ref_dir = repo / "build" / "validate" / args.family / variant / case_name / "ref"
 
