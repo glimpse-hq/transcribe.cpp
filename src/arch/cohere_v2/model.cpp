@@ -635,7 +635,16 @@ transcribe_status make_run_config(CohereV2Session *             s,
 
     std::vector<std::vector<int32_t>> phrases;
     for (int32_t i = 0; params != nullptr && i < params->n_vocabulary; ++i) {
-        phrases.push_back(m->text.encode(params->vocabulary[i]));
+        std::vector<int32_t> ids  = m->text.encode(params->vocabulary[i]);
+        // Most Han and kana characters have no merged "▁X" piece, so a term encodes as a bare "▁" plus
+        // characters; mid-sentence those characters follow no "▁", and a bare "▁" starts nearly every transcript.
+        size_t               lead = 0;
+        while (lead < ids.size() && m->text.token(ids[lead]) == "\xE2\x96\x81") {
+            ++lead;
+        }
+        if (lead < ids.size()) {
+            phrases.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(lead), ids.end());
+        }
     }
     rc.boost.build(phrases, kBoostScore);
     return TRANSCRIBE_OK;
