@@ -127,7 +127,7 @@ not been exercised here.
 
 With the companion, the ggml encoder weights are never used.
 `scripts/extract-coreml-decoder.py` writes a decoder-only GGUF without them
-(see [Core ML](../coreml.md#decoder-only-packages-parakeet-tdt-v3-qwen3-asr)):
+(see [Core ML](../coreml.md#decoder-only-packages-parakeet-tdt-v3-qwen3-asr-whisper-cohere-transcribe-2)):
 the 0.6B Q8_0 file goes from 850 MB to 640 MB and peak memory drops by about
 220 MB. Such a model requires the companion and returns an error for input
 over its capacity instead of falling back. On 70 LibriSpeech, synthetic and

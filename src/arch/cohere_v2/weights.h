@@ -238,6 +238,7 @@ struct Weights {
     std::vector<ggml_tensor **> all_slots();
 };
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w);
+// encoder = false binds no enc.* tensors (a decoder-only GGUF for a Core ML encoder).
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool encoder = true);
 
 }  // namespace transcribe::cohere_v2

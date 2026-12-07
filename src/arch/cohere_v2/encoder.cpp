@@ -222,206 +222,218 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     eg.sub_masks.assign(2 * hp.sub_n_stages, nullptr);
     eg.sub_valid.assign(2 * hp.sub_n_stages, 0);
 
-    ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, eg.mel_in));  // [n_mels, T_mel]
-    x               = ggml_reshape_4d(ctx, x, hp.n_mels, T_mel, 1, 1);
-
-    int t_full  = T_mel;
-    int t_valid = L;
-    // conv0 -> mask -> act. Every Conv2d output is masked in time to the
-    // valid length (pointwise convs keep the length), before the activation.
-    x           = conv2d_n1(ctx, w.pre_encode.conv0_w, x, s, pad);
-    x           = conf::add_conv_bias(ctx, x, w.pre_encode.conv0_b);
-    t_full      = subsample_stage(t_full, hp);
-    t_valid     = subsample_stage(t_valid, hp);
-    bd.new_sub_mask(0, t_full, t_valid);
-    x = bd.time_mask(x, 0);
-    x = ggml_silu(ctx, x);
-    for (int st = 0; st + 1 < hp.sub_n_stages; ++st) {
-        // Direct depthwise op (one pass over all channels) on GPUs and, on the
-        // CPU, for quantized files (CPU wall time -1..-13%, nano Q8_0 most).
-        // BF16 / F16 / F32 files on the CPU keep the im2col form (the C
-        // channels as C single-channel images, vec_dot over K = 9): the
-        // reference-dtype parity path the tolerances are measured on; the
-        // direct op rounds differently (as accurate vs a float64 evaluation,
-        // but a different draw at the ill-conditioned frames).
-        x       = cfg.dw_direct ? ggml_conv_2d_dw_direct(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1) :
-                                  conf::conv_2d_dw_f32(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1);
-        x       = conf::add_conv_bias(ctx, x, w.pre_encode.dw_b[st]);
-        t_full  = subsample_stage(t_full, hp);
-        t_valid = subsample_stage(t_valid, hp);
-        bd.new_sub_mask(1 + 2 * st, t_full, t_valid);
-        x = bd.time_mask(x, 1 + 2 * st);
-        x = cfg.gpu ? pointwise_n1(ctx, w.pre_encode.pw_w[st], x) : conv2d_n1(ctx, w.pre_encode.pw_w[st], x, 1, 0);
-        x = conf::add_conv_bias(ctx, x, w.pre_encode.pw_b[st]);
-        bd.new_sub_mask(2 + 2 * st, t_full, t_valid);
-        x = bd.time_mask(x, 2 + 2 * st);
-        x = ggml_silu(ctx, x);
-    }
-    // Flatten like transpose(1, 2).reshape(B, T, C * F): channel-major, then
-    // freq. x [F', T, C] -> [F', C, T] -> [C * F', T].
-    {
-        const int64_t F = x->ne[0];
-        const int64_t C = x->ne[2];
-        x               = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-        x               = ggml_reshape_2d(ctx, x, F * C, t_full);
-    }
-    x = bd.linear(x, w.pre_encode.out_w, w.pre_encode.out_b);  // [d, T_full]
-    if (bd.keep(DumpLevel::Light)) {
-        bd.dump(x, "enc.pre_encode.out");
-    }
-
-    eg.T_full   = t_full;
-    eg.T_valid  = t_valid;
-    const int T = t_full;
-
-    // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
-    eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
-    eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
-    ggml_set_name(eg.rope_cos, "enc.rope.cos");
-    ggml_set_name(eg.rope_sin, "enc.rope.sin");
-    ggml_set_input(eg.rope_cos);
-    ggml_set_input(eg.rope_sin);
-    ggml_tensor * cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
-    ggml_tensor * sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
-    if (t_valid < T) {
-        // Key mask (create_bidirectional_mask over the subsampled attention
-        // mask) and the conv module's frame mask.
-        eg.attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T, T);
-        ggml_set_name(eg.attn_mask, "enc.attn_mask");
-        ggml_set_input(eg.attn_mask);
-        eg.conv_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
-        ggml_set_name(eg.conv_mask, "enc.conv_mask");
-        ggml_set_input(eg.conv_mask);
-    }
-    const float kq_scale = static_cast<float>(std::pow(static_cast<double>(hd), -0.5));
-
-    std::vector<bool> detail(hp.enc_n_layers, false);
-    for (int i : { 0, hp.ctc_layer, hp.wbh_layer, hp.enc_n_layers - 1 }) {
-        detail[i] = true;
-    }
-
     ggml_tensor * ctc_src = nullptr;
     ggml_tensor * wbh_src = nullptr;
+    ggml_tensor * fin     = nullptr;
+    int           t_valid = L;
+    if (cfg.external) {
+        eg.T_full  = subsample_length(T_mel, hp);
+        eg.T_valid = t_valid = subsample_length(L, hp);
+        eg.ext_in            = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * d, eg.T_full);
+        ggml_set_name(eg.ext_in, "enc.coreml.out");
+        ggml_set_input(eg.ext_in);
+        const size_t es = ggml_element_size(eg.ext_in);
+        fin             = ggml_view_2d(ctx, eg.ext_in, d, eg.T_full, eg.ext_in->nb[1], 0);
+        ctc_src         = ggml_view_2d(ctx, eg.ext_in, d, eg.T_full, eg.ext_in->nb[1], d * es);
+        wbh_src         = ggml_view_2d(ctx, eg.ext_in, d, eg.T_full, eg.ext_in->nb[1], 2 * d * es);
+    } else {
+        ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, eg.mel_in));  // [n_mels, T_mel]
+        x               = ggml_reshape_4d(ctx, x, hp.n_mels, T_mel, 1, 1);
 
-    for (int il = 0; il < hp.enc_n_layers; ++il) {
-        const EncBlock & b   = w.blocks[il];
-        const bool       det = detail[il] && bd.keep(DumpLevel::Full);
-        char             pfx[48];
-        std::snprintf(pfx, sizeof(pfx), "enc.block.%d", il);
-        const std::string P(pfx);
-
-        // x += 0.5 * FFN1(RMSNorm(x))   (M CohereAsrV2EncoderBlock.forward)
+        int t_full = T_mel;
+        // conv0 -> mask -> act. Every Conv2d output is masked in time to the
+        // valid length (pointwise convs keep the length), before the activation.
+        x          = conv2d_n1(ctx, w.pre_encode.conv0_w, x, s, pad);
+        x          = conf::add_conv_bias(ctx, x, w.pre_encode.conv0_b);
+        t_full     = subsample_stage(t_full, hp);
+        t_valid    = subsample_stage(t_valid, hp);
+        bd.new_sub_mask(0, t_full, t_valid);
+        x = bd.time_mask(x, 0);
+        x = ggml_silu(ctx, x);
+        for (int st = 0; st + 1 < hp.sub_n_stages; ++st) {
+            // Direct depthwise op (one pass over all channels) on GPUs and, on the
+            // CPU, for quantized files (CPU wall time -1..-13%, nano Q8_0 most).
+            // BF16 / F16 / F32 files on the CPU keep the im2col form (the C
+            // channels as C single-channel images, vec_dot over K = 9): the
+            // reference-dtype parity path the tolerances are measured on; the
+            // direct op rounds differently (as accurate vs a float64 evaluation,
+            // but a different draw at the ill-conditioned frames).
+            x       = cfg.dw_direct ? ggml_conv_2d_dw_direct(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1) :
+                                      conf::conv_2d_dw_f32(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1);
+            x       = conf::add_conv_bias(ctx, x, w.pre_encode.dw_b[st]);
+            t_full  = subsample_stage(t_full, hp);
+            t_valid = subsample_stage(t_valid, hp);
+            bd.new_sub_mask(1 + 2 * st, t_full, t_valid);
+            x = bd.time_mask(x, 1 + 2 * st);
+            x = cfg.gpu ? pointwise_n1(ctx, w.pre_encode.pw_w[st], x) : conv2d_n1(ctx, w.pre_encode.pw_w[st], x, 1, 0);
+            x = conf::add_conv_bias(ctx, x, w.pre_encode.pw_b[st]);
+            bd.new_sub_mask(2 + 2 * st, t_full, t_valid);
+            x = bd.time_mask(x, 2 + 2 * st);
+            x = ggml_silu(ctx, x);
+        }
+        // Flatten like transpose(1, 2).reshape(B, T, C * F): channel-major, then
+        // freq. x [F', T, C] -> [F', C, T] -> [C * F', T].
         {
-            ggml_tensor * h = bd.rms(x, b.norm_ff1_w);
-            if (det) {
-                bd.dump(h, P + ".ff1.norm");
-            }
-            ggml_tensor * f = bd.ffn(h, b.ff1_gate_w, b.ff1_gate_b, b.ff1_up_w, b.ff1_up_b, b.ff1_down_w, b.ff1_down_b,
-                                     b.ff1_gu_w, b.ff1_gu_b, det, (P + ".ff1").c_str());
-            x               = ggml_add(ctx, x, ggml_scale(ctx, f, hp.enc_ffn_scale));
+            const int64_t F = x->ne[0];
+            const int64_t C = x->ne[2];
+            x               = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+            x               = ggml_reshape_2d(ctx, x, F * C, t_full);
+        }
+        x = bd.linear(x, w.pre_encode.out_w, w.pre_encode.out_b);  // [d, T_full]
+        if (bd.keep(DumpLevel::Light)) {
+            bd.dump(x, "enc.pre_encode.out");
         }
 
-        // x += attn(RMSNorm(x))   (M CohereAsrV2EncoderAttention.forward)
-        {
-            ggml_tensor * h = bd.rms(x, b.norm_attn_w);
-            if (det) {
-                bd.dump(h, P + ".attn.norm");
-            }
-            ggml_tensor * q = nullptr;
-            ggml_tensor * k = nullptr;
-            ggml_tensor * v = nullptr;
-            if (b.attn_qkv_w != nullptr) {
-                // One matmul over q || k || v, then strided views per part.
-                ggml_tensor * qkv = ggml_mul_mat(ctx, b.attn_qkv_w, h);  // [3d, T]
-                const size_t  es  = ggml_element_size(qkv);
-                q                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 0);
-                k                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], d * es);
-                v                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 2 * d * es);
-            } else {
-                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T);
-                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
-                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
-            }
-            q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
-            k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
+        eg.T_full   = t_full;
+        eg.T_valid  = t_valid;
+        const int T = t_full;
 
-            ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * Vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
-            ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);                           // [T_k, T_q, H]
-            kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
-            ggml_tensor * o  = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
-            o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
-            o                = ggml_reshape_2d(ctx, o, d, T);
-            o                = bd.linear(o, b.attn_out_w, b.attn_out_b);
-            if (det) {
-                bd.dump(o, P + ".attn.out");
-            }
-            x = ggml_add(ctx, x, o);
+        // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
+        eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+        eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+        ggml_set_name(eg.rope_cos, "enc.rope.cos");
+        ggml_set_name(eg.rope_sin, "enc.rope.sin");
+        ggml_set_input(eg.rope_cos);
+        ggml_set_input(eg.rope_sin);
+        ggml_tensor * cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
+        ggml_tensor * sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
+        if (t_valid < T) {
+            // Key mask (create_bidirectional_mask over the subsampled attention
+            // mask) and the conv module's frame mask.
+            eg.attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T, T);
+            ggml_set_name(eg.attn_mask, "enc.attn_mask");
+            ggml_set_input(eg.attn_mask);
+            eg.conv_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
+            ggml_set_name(eg.conv_mask, "enc.conv_mask");
+            ggml_set_input(eg.conv_mask);
+        }
+        const float kq_scale = static_cast<float>(std::pow(static_cast<double>(hd), -0.5));
+
+        std::vector<bool> detail(hp.enc_n_layers, false);
+        for (int i : { 0, hp.ctc_layer, hp.wbh_layer, hp.enc_n_layers - 1 }) {
+            detail[i] = true;
         }
 
-        // x += conv(RMSNorm(x))   (M CohereAsrV2EncoderConvolutionModule.forward)
-        {
-            ggml_tensor * h = bd.rms(x, b.norm_conv_w);
-            if (det) {
-                bd.dump(h, P + ".conv.norm");
+        for (int il = 0; il < hp.enc_n_layers; ++il) {
+            const EncBlock & b   = w.blocks[il];
+            const bool       det = detail[il] && bd.keep(DumpLevel::Full);
+            char             pfx[48];
+            std::snprintf(pfx, sizeof(pfx), "enc.block.%d", il);
+            const std::string P(pfx);
+
+            // x += 0.5 * FFN1(RMSNorm(x))   (M CohereAsrV2EncoderBlock.forward)
+            {
+                ggml_tensor * h = bd.rms(x, b.norm_ff1_w);
+                if (det) {
+                    bd.dump(h, P + ".ff1.norm");
+                }
+                ggml_tensor * f = bd.ffn(h, b.ff1_gate_w, b.ff1_gate_b, b.ff1_up_w, b.ff1_up_b, b.ff1_down_w,
+                                         b.ff1_down_b, b.ff1_gu_w, b.ff1_gu_b, det, (P + ".ff1").c_str());
+                x               = ggml_add(ctx, x, ggml_scale(ctx, f, hp.enc_ffn_scale));
             }
-            ggml_tensor * c  = bd.linear(h, b.conv_pw1_w, b.conv_pw1_b);  // [2d, T]
-            // GLU over channels: first half * sigmoid(second half).
-            ggml_tensor * ca = ggml_view_2d(ctx, c, d, T, c->nb[1], 0);
-            ggml_tensor * cb = ggml_view_2d(ctx, c, d, T, c->nb[1], static_cast<size_t>(d) * c->nb[0]);
-            c                = ggml_mul(ctx, ca, ggml_sigmoid(ctx, cb));  // [d, T]
-            if (eg.conv_mask != nullptr) {
-                c = ggml_mul(ctx, c, eg.conv_mask);                       // masked_fill of the padding frame
+
+            // x += attn(RMSNorm(x))   (M CohereAsrV2EncoderAttention.forward)
+            {
+                ggml_tensor * h = bd.rms(x, b.norm_attn_w);
+                if (det) {
+                    bd.dump(h, P + ".attn.norm");
+                }
+                ggml_tensor * q = nullptr;
+                ggml_tensor * k = nullptr;
+                ggml_tensor * v = nullptr;
+                if (b.attn_qkv_w != nullptr) {
+                    // One matmul over q || k || v, then strided views per part.
+                    ggml_tensor * qkv = ggml_mul_mat(ctx, b.attn_qkv_w, h);  // [3d, T]
+                    const size_t  es  = ggml_element_size(qkv);
+                    q                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 0);
+                    k                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], d * es);
+                    v                 = ggml_view_3d(ctx, qkv, hd, nh, T, hd * es, qkv->nb[1], 2 * d * es);
+                } else {
+                    q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T);
+                    k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
+                    v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
+                }
+                q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
+                k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
+
+                ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
+                ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
+                ggml_tensor * Vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
+                ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);                           // [T_k, T_q, H]
+                kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
+                ggml_tensor * o  = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
+                o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
+                o                = ggml_reshape_2d(ctx, o, d, T);
+                o                = bd.linear(o, b.attn_out_w, b.attn_out_b);
+                if (det) {
+                    bd.dump(o, P + ".attn.out");
+                }
+                x = ggml_add(ctx, x, o);
             }
-            // Depthwise conv1d (k, pad (k-1)/2, groups = d) as ssm_conv over the
-            // time-major, zero-padded input: out[c, t] = sum_j xpad[t + j, c] * w[c, j].
-            const int     kp = (hp.enc_conv_kernel - 1) / 2;
-            ggml_tensor * ct = ggml_cont(ctx, ggml_transpose(ctx, c));  // [T, d]
-            ct               = ggml_pad_ext(ctx, ct, kp, kp, 0, 0, 0, 0, 0, 0);
-            ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, 1);
-            ggml_tensor * y  = ggml_ssm_conv(ctx, ct, ggml_reshape_2d(ctx, b.conv_dw_w, hp.enc_conv_kernel, d));
-            y                = ggml_reshape_2d(ctx, y, d, T);
-            if (b.conv_dw_b != nullptr) {
-                y = ggml_add(ctx, y, b.conv_dw_b);
+
+            // x += conv(RMSNorm(x))   (M CohereAsrV2EncoderConvolutionModule.forward)
+            {
+                ggml_tensor * h = bd.rms(x, b.norm_conv_w);
+                if (det) {
+                    bd.dump(h, P + ".conv.norm");
+                }
+                ggml_tensor * c  = bd.linear(h, b.conv_pw1_w, b.conv_pw1_b);  // [2d, T]
+                // GLU over channels: first half * sigmoid(second half).
+                ggml_tensor * ca = ggml_view_2d(ctx, c, d, T, c->nb[1], 0);
+                ggml_tensor * cb = ggml_view_2d(ctx, c, d, T, c->nb[1], static_cast<size_t>(d) * c->nb[0]);
+                c                = ggml_mul(ctx, ca, ggml_sigmoid(ctx, cb));  // [d, T]
+                if (eg.conv_mask != nullptr) {
+                    c = ggml_mul(ctx, c, eg.conv_mask);                       // masked_fill of the padding frame
+                }
+                // Depthwise conv1d (k, pad (k-1)/2, groups = d) as ssm_conv over the
+                // time-major, zero-padded input: out[c, t] = sum_j xpad[t + j, c] * w[c, j].
+                const int     kp = (hp.enc_conv_kernel - 1) / 2;
+                ggml_tensor * ct = ggml_cont(ctx, ggml_transpose(ctx, c));  // [T, d]
+                ct               = ggml_pad_ext(ctx, ct, kp, kp, 0, 0, 0, 0, 0, 0);
+                ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, 1);
+                ggml_tensor * y  = ggml_ssm_conv(ctx, ct, ggml_reshape_2d(ctx, b.conv_dw_w, hp.enc_conv_kernel, d));
+                y                = ggml_reshape_2d(ctx, y, d, T);
+                if (b.conv_dw_b != nullptr) {
+                    y = ggml_add(ctx, y, b.conv_dw_b);
+                }
+                // BatchNorm1d (eval): x * alpha + beta.
+                y = ggml_add(ctx, ggml_mul(ctx, y, b.conv_bn_alpha), b.conv_bn_beta);
+                y = ggml_silu(ctx, y);
+                y = bd.linear(y, b.conv_pw2_w, b.conv_pw2_b);
+                if (det) {
+                    bd.dump(y, P + ".conv.out");
+                }
+                x = ggml_add(ctx, x, y);
             }
-            // BatchNorm1d (eval): x * alpha + beta.
-            y = ggml_add(ctx, ggml_mul(ctx, y, b.conv_bn_alpha), b.conv_bn_beta);
-            y = ggml_silu(ctx, y);
-            y = bd.linear(y, b.conv_pw2_w, b.conv_pw2_b);
-            if (det) {
-                bd.dump(y, P + ".conv.out");
+
+            // x += 0.5 * FFN2(RMSNorm(x))
+            {
+                ggml_tensor * h = bd.rms(x, b.norm_ff2_w);
+                if (det) {
+                    bd.dump(h, P + ".ff2.norm");
+                }
+                ggml_tensor * f = bd.ffn(h, b.ff2_gate_w, b.ff2_gate_b, b.ff2_up_w, b.ff2_up_b, b.ff2_down_w,
+                                         b.ff2_down_b, b.ff2_gu_w, b.ff2_gu_b, det, (P + ".ff2").c_str());
+                x               = ggml_add(ctx, x, ggml_scale(ctx, f, hp.enc_ffn_scale));
             }
-            x = ggml_add(ctx, x, y);
+
+            if (bd.keep(DumpLevel::Full) || (bd.keep(DumpLevel::Light) && detail[il])) {
+                bd.dump(x, P + ".out");
+            }
+            if (il == hp.ctc_layer) {
+                ctc_src = x;
+            }
+            if (il == hp.wbh_layer) {
+                wbh_src = x;
+            }
         }
 
-        // x += 0.5 * FFN2(RMSNorm(x))
-        {
-            ggml_tensor * h = bd.rms(x, b.norm_ff2_w);
-            if (det) {
-                bd.dump(h, P + ".ff2.norm");
-            }
-            ggml_tensor * f = bd.ffn(h, b.ff2_gate_w, b.ff2_gate_b, b.ff2_up_w, b.ff2_up_b, b.ff2_down_w, b.ff2_down_b,
-                                     b.ff2_gu_w, b.ff2_gu_b, det, (P + ".ff2").c_str());
-            x               = ggml_add(ctx, x, ggml_scale(ctx, f, hp.enc_ffn_scale));
+        // Final RMSNorm (M CohereAsrV2Encoder.out_norm) and the decoder's
+        // encoder projection (M CohereAsrV2Decoder.proj, no bias).
+        fin = bd.rms(x, w.enc_final_norm);
+        if (bd.keep(DumpLevel::Light) || (cfg.long_form && cfg.dump_level != DumpLevel::None)) {
+            bd.dump(fin, "enc.final");
         }
-
-        if (bd.keep(DumpLevel::Full) || (bd.keep(DumpLevel::Light) && detail[il])) {
-            bd.dump(x, P + ".out");
-        }
-        if (il == hp.ctc_layer) {
-            ctc_src = x;
-        }
-        if (il == hp.wbh_layer) {
-            wbh_src = x;
-        }
-    }
-
-    // Final RMSNorm (M CohereAsrV2Encoder.out_norm) and the decoder's
-    // encoder projection (M CohereAsrV2Decoder.proj, no bias).
-    ggml_tensor * fin = bd.rms(x, w.enc_final_norm);
-    if (bd.keep(DumpLevel::Light) || (cfg.long_form && cfg.dump_level != DumpLevel::None)) {
-        bd.dump(fin, "enc.final");
     }
     eg.enc_dec_out = ggml_mul_mat(ctx, w.enc_dec_proj, fin);  // [D, T_full]
     if (bd.keep(DumpLevel::Light)) {
@@ -570,6 +582,9 @@ void fill_encoder_inputs(const EncoderGraph & eg,
             v[t] = 1.0f;
         }
         ggml_backend_tensor_set(eg.conv_mask, v.data(), 0, v.size() * sizeof(float));
+    }
+    if (eg.rope_cos == nullptr) {
+        return;
     }
     std::vector<float> c, s;
     rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, T, c, s);

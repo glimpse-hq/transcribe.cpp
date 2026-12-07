@@ -153,6 +153,8 @@ Both variants support:
 - **Batching**. `run_batch` runs the encoder and heads per utterance and
   batches the decoder over utterances. On CPU its output is byte-identical
   to serial runs.
+- **Vocabulary** (`run_params.vocabulary`): phrase boosting during greedy
+  decoding (see below).
 - **Cancellation**.
 
 Not supported: streaming, translation, speaker diarization, reporting the
@@ -164,6 +166,62 @@ is ignored with a `WARN`. There are no token timestamps. Segment timestamps
 are coarse: a `segment` request returns one segment per long-form piece,
 timed by that piece's span, because upstream has no segmenter to validate
 against.
+
+### Vocabulary boosting
+
+The model has no prompt slot for custom words, so each vocabulary entry is
+tokenized and added to a token trie (`src/transcribe-phrase-boost.h`, shared
+with Parakeet). While decoding, every token that continues a term already
+started gets +10 on its logit; the first token of a term gets nothing, so a
+term only wins once the audio already points at it. 3 to 6 barely changes the
+output (the decoder is very confident) and 16 starts rewriting common words
+("I am" to "Ian").
+
+On a private set of 273 dictations containing four uncommon names and 600
+that contain none of them, the nano model spells the terms right in 102 of
+122 cases with boosting (2 without), inserts a term where none was spoken
+once, and changes 1 of 31,836 words in the other recordings. With a 30-term
+adversarial vocabulary on 500 LibriSpeech test-clean clips, 1 of 9,954 words
+changes (WER 2.06% to 2.07%). The 2B model: 98 of 122, 2 false inserts, and
+2 of 9,954 words changed (WER 1.77% to 1.78%).
+
+### Apple Neural Engine encoder (optional)
+
+Cohere Transcribe 2 uses the [shared Core ML encoder runtime](../coreml.md).
+The companion returns the final-normed encoder output and the two timestamp
+taps packed as one `[1, T, 3 * d_model]` tensor; the decoder projection and
+both timestamp heads stay on ggml.
+
+```bash
+uv run --python 3.12 scripts/convert-cohere-v2-gguf-to-coreml.py \
+  cohere-transcribe-2.0-nano-BF16.gguf --int8 --extra-frames 1504 1024 --compile \
+  --output cohere-transcribe-2.0-nano-Q8_0-encoder.mlpackage
+
+TRANSCRIBE_COHERE_V2_COREML_MODEL=cohere-transcribe-2.0-nano-Q8_0-encoder.mlmodelc \
+  build/bin/transcribe-cli -m cohere-transcribe-2.0-nano-Q8_0.gguf samples/jfk.wav
+```
+
+The default capacity is 3504 mel frames, one long-form piece (35 s);
+`--extra-frames` adds smaller functions (macOS 15) that short audio uses.
+Input over capacity returns an error. The converter carries the residual
+stream divided by 64, folded into the weights that write to it, because the
+2B model's residual passes 6900 and fp16 RMSNorm would overflow.
+
+Nano, int8, M2 Pro: encoder time is 15 ms for 5 s, 17 ms for 10 s and 67 ms
+for 34 s, against 29, 46 and 142 ms on Metal; a 554 s recording takes 3.9 s
+instead of 4.6 s. Against the reference transcripts, 26 of 28 match exactly
+in each style (ggml: 28 of 28; the two differences are one French word ending
+and a Chinese name); WER on 500 LibriSpeech test-clean clips is 2.06% on
+both paths, and word timestamps match ggml.
+
+The 2B model converts (four chained stages) and matches ggml on the Core ML
+CPU path, but on the Neural Engine its output drifts over the last 12 blocks
+(cosine 0.94 with ggml after the final norm), which breaks transcripts. Use
+it on ggml only.
+
+`scripts/extract-coreml-decoder.py` writes the decoder-only GGUF (it keeps
+`dec.`, `frontend.`, `ts.` and `enc_dec_proj.`): nano Q8_0 goes from 528 MB
+to 145 MB, with identical transcripts.
 
 ### Transcript style: verbatim and clean
 

@@ -1,6 +1,6 @@
 # Core ML encoder companion
 
-This branch supports optional Qwen3-ASR, offline Parakeet, and Whisper Core ML encoders. The
+This branch supports optional Qwen3-ASR, offline Parakeet, Whisper and Cohere Transcribe 2 Core ML encoders. The
 audio frontend and decoder remain in the existing transcribe.cpp engine.
 
 ## Build and load
@@ -109,7 +109,7 @@ first load compiles for about 12 s, cached loads take 0.1 s. A missing or mismat
 See `docs/models/parakeet.md` for the adapter contract and supported variants.
 
 
-### Decoder-only packages (Parakeet TDT V3, Qwen3-ASR, Whisper)
+### Decoder-only packages (Parakeet TDT V3, Qwen3-ASR, Whisper, Cohere Transcribe 2)
 
 `scripts/extract-coreml-decoder.py SOURCE.gguf OUTPUT-decoder.gguf` copies the
 original GGUF metadata and every non-encoder tensor, omitting `enc.*`.
@@ -121,6 +121,6 @@ the extraction step does not change the encoder or decoder weights.
 `WhisperModel::decoder_only` skip encoder tensor validation and preparation.
 Parakeet supports this package for offline TDT V3 only. Session creation
 requires the matching Core ML companion; builds without Core ML cannot create
-such a session. Parakeet and Qwen3-ASR inputs exceeding the companion capacity
+such a session. Parakeet, Qwen3-ASR and Cohere Transcribe 2 inputs exceeding the companion capacity
 return an error requesting chunking; Whisper always encodes fixed 30 s windows.
 Full GGUF models retain their existing CPU/GPU path and over-capacity fallback.

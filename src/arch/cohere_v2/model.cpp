@@ -26,7 +26,12 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-phrase-boost.h"
 #include "weights.h"
+
+#ifdef TRANSCRIBE_COREML
+#    include "transcribe-coreml.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -84,6 +89,9 @@ CohereV2Model::~CohereV2Model() {
 }
 
 CohereV2Session::~CohereV2Session() {
+#ifdef TRANSCRIBE_COREML
+    coreml_encoder_free(coreml_encoder);
+#endif
     caches.clear();  // frees the KV buffers before the base frees sched / compute_ctx
 }
 
@@ -224,8 +232,11 @@ transcribe_status promote_weights_to_f32(CohereV2Model & m) {
 // (batch_norm_cpu_collect_linear_and_constant_terms): invstd = 1 /
 // sqrt(var + eps), alpha = invstd * weight, beta = bias - mean * alpha (f32).
 transcribe_status prepare_batch_norm(CohereV2Model & m) {
-    const size_t     n_blocks = m.weights.blocks.size();
-    const int        d        = m.hparams.enc_d_model;
+    const size_t n_blocks = m.weights.blocks.size();
+    if (n_blocks == 0) {
+        return TRANSCRIBE_OK;
+    }
+    const int        d = m.hparams.enc_d_model;
     ggml_init_params ip{};
     ip.mem_size   = (2 * n_blocks + 1) * ggml_tensor_overhead() + 256;
     ip.mem_buffer = nullptr;
@@ -373,6 +384,12 @@ transcribe_status load_header(Loader &                             loader,
     if (const auto st = read_hparams(loader.gguf(), m->hparams); st != TRANSCRIBE_OK) {
         return st;
     }
+    if (const int64_t key = gguf_find_key(loader.gguf(), "stt.cohere_v2.decoder_only"); key >= 0) {
+        if (gguf_get_kv_type(loader.gguf(), key) != GGUF_TYPE_BOOL) {
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        m->decoder_only = gguf_get_val_bool(loader.gguf(), key);
+    }
     if (const auto st = m->text.load(loader.gguf()); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -430,7 +447,7 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
     if (gguf_data == nullptr) {
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights); st != TRANSCRIBE_OK) {
+    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights, !m->decoder_only); st != TRANSCRIBE_OK) {
         gguf_free(gguf_data);
         return st;
     }
@@ -477,13 +494,43 @@ transcribe_status init_context(transcribe_model *                model,
     s->n_threads = params->n_threads;
     s->kv_type   = params->kv_type;
     s->n_ctx     = transcribe_session_params_n_ctx(params);
-    *out_ctx     = s.release();
+    auto * m     = static_cast<CohereV2Model *>(model);
+    if (const char * path = transcribe::session_coreml_encoder_path(params, "TRANSCRIBE_COHERE_V2_COREML_MODEL")) {
+#ifdef TRANSCRIBE_COREML
+        const HParams & hp = m->hparams;
+        s->coreml_encoder  = coreml_encoder_load(path, model->variant.c_str(), hp.n_mels, 0, 3 * hp.enc_d_model,
+                                                 hp.sub_factor, true, /*capacity_out=*/-1);
+        if (s->coreml_encoder != nullptr && coreml_encoder_capacity_out(s->coreml_encoder) !=
+                                                subsample_length(coreml_encoder_capacity(s->coreml_encoder), hp)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s Core ML: output rows do not match the subsampled capacity", kTag);
+            coreml_encoder_free(s->coreml_encoder);
+            s->coreml_encoder = nullptr;
+        }
+        if (s->coreml_encoder == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+#else
+        (void) path;
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: rebuild with TRANSCRIBE_COREML=ON to use a Core ML encoder", kTag);
+        return TRANSCRIBE_ERR_INVALID_ARG;
+#endif
+    }
+    if (m->decoder_only && s->coreml_encoder == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decoder-only GGUF requires a matching Core ML encoder", kTag);
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    *out_ctx = s.release();
     return TRANSCRIBE_OK;
 }
 
 // ---------------------------------------------------------------------------
 // Per-run configuration
 // ---------------------------------------------------------------------------
+
+// Phrase boost per matched token after a term's first, in logits. The decoder
+// is confident: 3 to 6 barely moves uncommon names, 16 rewrites common words
+// into terms ("I am" -> "Ian").
+constexpr float kBoostScore = 10.0f;
 
 struct RunConfig {
     std::vector<int32_t>      prompt;
@@ -492,6 +539,7 @@ struct RunConfig {
     DumpLevel                 dump    = DumpLevel::None;
     int                       cap     = 0;  // total sequence cap (prompt included)
     ggml_type                 kv_type = GGML_TYPE_F32;
+    transcribe::PhraseBoost   boost;        // run_params vocabulary; empty = plain greedy
 
     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
 };
@@ -584,6 +632,12 @@ transcribe_status make_run_config(CohereV2Session *             s,
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    std::vector<std::vector<int32_t>> phrases;
+    for (int32_t i = 0; params != nullptr && i < params->n_vocabulary; ++i) {
+        phrases.push_back(m->text.encode(params->vocabulary[i]));
+    }
+    rc.boost.build(phrases, kBoostScore);
     return TRANSCRIBE_OK;
 }
 
@@ -730,7 +784,32 @@ transcribe_status encode_piece(CohereV2Session *     s,
     if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
         return st;
     }
+    std::vector<float> coreml_out;
+    int64_t            coreml_us = 0;
+#ifdef TRANSCRIBE_COREML
+    if (s->coreml_encoder != nullptr) {
+        if (T_mel > coreml_encoder_capacity(s->coreml_encoder)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s Core ML: %d mel frames exceed the encoder capacity %d", kTag, T_mel,
+                    coreml_encoder_capacity(s->coreml_encoder));
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        // The valid frames only, so mel_length masks exactly what the ggml graph masks.
+        const int          L = out.n_mel_valid;
+        std::vector<float> mel(static_cast<size_t>(hp.n_mels) * L);
+        for (int c = 0; c < hp.n_mels; ++c) {
+            std::memcpy(mel.data() + static_cast<size_t>(c) * L, s->mel_buf.data() + static_cast<size_t>(c) * T_mel,
+                        static_cast<size_t>(L) * sizeof(float));
+        }
+        const int64_t t0 = ggml_time_us();
+        if (!coreml_encoder_run(s->coreml_encoder, mel.data(), L, /*time_major=*/false, coreml_out,
+                                subsample_length(T_mel, hp))) {
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        coreml_us = ggml_time_us() - t0;
+    }
+#endif
     EncoderConfig cfg;
+    cfg.external     = !coreml_out.empty();
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
     cfg.heads        = opt.heads;
@@ -766,14 +845,20 @@ transcribe_status encode_piece(CohereV2Session *     s,
     if (const auto st = alloc_and_compute(
             s, eg.graph,
             [&]() {
-                ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
+                // With a Core ML encoder the mel only feeds the boundary head.
+                if (eg.mel_in->buffer != nullptr) {
+                    ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
+                }
+                if (eg.ext_in != nullptr) {
+                    ggml_backend_tensor_set(eg.ext_in, coreml_out.data(), 0, coreml_out.size() * sizeof(float));
+                }
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
             },
             "encoder");
         st != TRANSCRIBE_OK) {
         return st;
     }
-    out.enc_us = ggml_time_us() - t_enc0;
+    out.enc_us = ggml_time_us() - t_enc0 + coreml_us;
 
     const int D = hp.dec_d_model;
     out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
@@ -821,11 +906,12 @@ struct StreamOut {
 };
 
 struct DecodeRequest {
-    const std::vector<int32_t> * prompt    = nullptr;
-    int                          cap       = 0;
-    ggml_type                    kv_type   = GGML_TYPE_F32;
-    DumpLevel                    dump      = DumpLevel::None;  // single stream only
-    bool                         long_form = false;
+    const std::vector<int32_t> *    prompt    = nullptr;
+    const transcribe::PhraseBoost * boost     = nullptr;
+    int                             cap       = 0;
+    ggml_type                       kv_type   = GGML_TYPE_F32;
+    DumpLevel                       dump      = DumpLevel::None;  // single stream only
+    bool                            long_form = false;
 };
 
 KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
@@ -902,6 +988,20 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
     };
 
+    // Phrase boosting: the boosted argmax of one logits row, which also moves
+    // that stream's automaton.
+    const bool         boosting = req.boost != nullptr && !req.boost->empty();
+    std::vector<int>   boost_state(B, transcribe::PhraseBoost::root);
+    std::vector<float> row(boosting ? static_cast<size_t>(hp.vocab_size) : 0);
+    auto               boosted_pick = [&](ggml_tensor * logits, int r, int b) {
+        ggml_backend_tensor_get(logits, row.data(), static_cast<size_t>(r) * row.size() * sizeof(float),
+                                row.size() * sizeof(float));
+        req.boost->apply(boost_state[b], row.data(), hp.vocab_size, -1);
+        const int32_t t = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+        boost_state[b]  = req.boost->next(boost_state[b], t);
+        return t;
+    };
+
     // ---- prefill (step 0) ----
     std::vector<int32_t> next(B, 0);
     {
@@ -931,7 +1031,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         std::vector<int32_t> am(static_cast<size_t>(P) * B);
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
         for (int b = 0; b < B; ++b) {
-            next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
+            next[b] = boosting ? boosted_pick(dg.logits, b * P + (P - 1), b) : am[static_cast<size_t>(b) * P + (P - 1)];
             streams[b].n_past = P;
         }
     }
@@ -1048,6 +1148,11 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
         std::vector<int32_t> am(static_cast<size_t>(nb));
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        if (boosting) {
+            for (int i = 0; i < nb; ++i) {
+                am[i] = boosted_pick(dg.logits, i, active[i]);
+            }
+        }
         std::vector<int> still;
         for (int i = 0; i < nb; ++i) {
             const int b = active[i];
@@ -1295,6 +1400,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
         dr.prompt    = &rc.prompt;
+        dr.boost     = &rc.boost;
         dr.cap       = rc.cap;
         dr.kv_type   = rc.kv_type;
         dr.dump      = dump;
@@ -1471,6 +1577,7 @@ transcribe_status run_batch(transcribe_session *          session,
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
         dr.prompt          = &rc.prompt;
+        dr.boost           = &rc.boost;
         dr.cap             = rc.cap;
         dr.kv_type         = rc.kv_type;
         const auto    st   = decode_streams(s, m, ep, dr, outs);
@@ -1561,12 +1668,24 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
+transcribe_status load(Loader & loader, const transcribe_model_load_params * params, transcribe_model ** out_model) {
+    transcribe_model * model = nullptr;
+    if (const auto st = load_header(loader, params, &model); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    std::unique_ptr<CohereV2Model> owned(static_cast<CohereV2Model *>(model));
+    if (const auto st = load_weights(loader, params, owned.get()); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    *out_model = owned.release();
+    return TRANSCRIBE_OK;
+}
+
 }  // namespace
 
 extern const Arch arch = {
     /* .name             = */ "cohere_v2",
-    /* .load_header      = */ load_header,
-    /* .load_weights     = */ load_weights,
+    /* .load             = */ load,
     /* .init_context     = */ init_context,
     /* .run              = */ run,
     /* .run_batch        = */ run_batch,

@@ -44,6 +44,9 @@ struct EncoderConfig {
     // parity path; GPU-only forms never run on CPU.
     bool      gpu          = false;
     bool      metal        = false;
+    // Hidden states come from a Core ML encoder (EncoderGraph::ext_in) instead
+    // of the subsampling and blocks.
+    bool      external     = false;
     // Pre-encode depthwise convs as ggml's direct op: on GPUs, and on the CPU
     // for quantized files only (BF16 / F16 / F32 keep the im2col form there).
     bool      dw_direct    = false;
@@ -58,6 +61,7 @@ struct EncoderGraph {
     ggml_tensor *              rope_sin  = nullptr;  // [hd, T_full]
     ggml_tensor *              attn_mask = nullptr;  // [T_full, T_full] or null (no padding frame)
     ggml_tensor *              conv_mask = nullptr;  // [1, T_full] or null
+    ggml_tensor *              ext_in    = nullptr;  // [3 d, T_full]: final | CTC tap | boundary tap (external)
     // Subsampling time masks [1, T_stage, 1, 1] (null when the stage has no
     // padded frame) with the stage's valid length.
     std::vector<ggml_tensor *> sub_masks;

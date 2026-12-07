@@ -34,6 +34,10 @@
 #include <string>
 #include <vector>
 
+namespace transcribe {
+struct CoreMLEncoder;
+}
+
 namespace transcribe::cohere_v2 {
 
 void apply_family_invariants(transcribe_model & model);
@@ -91,6 +95,8 @@ struct CohereV2Model final : public transcribe_model {
     // The main linear weights are block-quantized (a Q8_0 / K-quant preset);
     // set at load (weights_are_quantized in model.cpp).
     bool quantized_weights = false;
+    // stt.cohere_v2.decoder_only: no enc.* tensors; needs a Core ML encoder.
+    bool decoder_only      = false;
 
     std::optional<transcribe::MelFrontend> mel;
 
@@ -102,6 +108,8 @@ struct CohereV2Session final : public transcribe_session {
     std::vector<float>                    mel_buf;
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;
+    // Core ML encoder companion: final hidden | CTC tap | boundary tap per frame.
+    transcribe::CoreMLEncoder *           coreml_encoder = nullptr;
 
     CohereV2Session() = default;
     ~CohereV2Session() override;

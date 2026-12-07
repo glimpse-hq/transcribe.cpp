@@ -442,7 +442,7 @@ std::vector<ggml_tensor **> Weights::all_slots() {
     return s;
 }
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w) {
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool encoder) {
     if (ctx_meta == nullptr) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -464,72 +464,74 @@ transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Wei
         freq = (freq + 2 * ((k - 1) / 2) - k) / hp.sub_stride + 1;
     }
 
-    // ----- subsampling -----
-    GET_CONV(w.pre_encode.conv0_w, "enc.pre_encode.conv.0.weight", k, k, 1, C);
-    GET_F32(w.pre_encode.conv0_b, "enc.pre_encode.conv.0.bias", C);
-    const int n_rest = hp.sub_n_stages - 1;
-    w.pre_encode.dw_w.assign(n_rest, nullptr);
-    w.pre_encode.dw_b.assign(n_rest, nullptr);
-    w.pre_encode.pw_w.assign(n_rest, nullptr);
-    w.pre_encode.pw_b.assign(n_rest, nullptr);
-    for (int s = 0; s < n_rest; ++s) {
-        const int idw = 3 * (s + 1) - 1;
-        const int ipw = 3 * (s + 1);
-        GET_CONV(w.pre_encode.dw_w[s], lname("enc.pre_encode.conv.%d.weight", idw), k, k, 1, C);
-        GET_F32(w.pre_encode.dw_b[s], lname("enc.pre_encode.conv.%d.bias", idw), C);
-        GET_CONV(w.pre_encode.pw_w[s], lname("enc.pre_encode.conv.%d.weight", ipw), 1, 1, C, C);
-        GET_F32(w.pre_encode.pw_b[s], lname("enc.pre_encode.conv.%d.bias", ipw), C);
+    if (encoder) {
+        // ----- subsampling -----
+        GET_CONV(w.pre_encode.conv0_w, "enc.pre_encode.conv.0.weight", k, k, 1, C);
+        GET_F32(w.pre_encode.conv0_b, "enc.pre_encode.conv.0.bias", C);
+        const int n_rest = hp.sub_n_stages - 1;
+        w.pre_encode.dw_w.assign(n_rest, nullptr);
+        w.pre_encode.dw_b.assign(n_rest, nullptr);
+        w.pre_encode.pw_w.assign(n_rest, nullptr);
+        w.pre_encode.pw_b.assign(n_rest, nullptr);
+        for (int s = 0; s < n_rest; ++s) {
+            const int idw = 3 * (s + 1) - 1;
+            const int ipw = 3 * (s + 1);
+            GET_CONV(w.pre_encode.dw_w[s], lname("enc.pre_encode.conv.%d.weight", idw), k, k, 1, C);
+            GET_F32(w.pre_encode.dw_b[s], lname("enc.pre_encode.conv.%d.bias", idw), C);
+            GET_CONV(w.pre_encode.pw_w[s], lname("enc.pre_encode.conv.%d.weight", ipw), 1, 1, C, C);
+            GET_F32(w.pre_encode.pw_b[s], lname("enc.pre_encode.conv.%d.bias", ipw), C);
+        }
+        GET_LIN(w.pre_encode.out_w, "enc.pre_encode.out.weight", C * freq, d);
+        GET_F32(w.pre_encode.out_b, "enc.pre_encode.out.bias", d);
+
+        // ----- encoder blocks -----
+        w.blocks.assign(hp.enc_n_layers, EncBlock{});
+        for (int i = 0; i < hp.enc_n_layers; ++i) {
+            auto & b = w.blocks[i];
+            GET_F32(b.norm_ff1_w, lname("enc.blocks.%d.norm_ff1.weight", i), d);
+            GET_LIN(b.ff1_gate_w, lname("enc.blocks.%d.ff1.gate_proj.weight", i), d, ff);
+            GET_LIN(b.ff1_up_w, lname("enc.blocks.%d.ff1.up_proj.weight", i), d, ff);
+            GET_LIN(b.ff1_down_w, lname("enc.blocks.%d.ff1.down_proj.weight", i), ff, d);
+            GET_F32(b.norm_ff2_w, lname("enc.blocks.%d.norm_ff2.weight", i), d);
+            GET_LIN(b.ff2_gate_w, lname("enc.blocks.%d.ff2.gate_proj.weight", i), d, ff);
+            GET_LIN(b.ff2_up_w, lname("enc.blocks.%d.ff2.up_proj.weight", i), d, ff);
+            GET_LIN(b.ff2_down_w, lname("enc.blocks.%d.ff2.down_proj.weight", i), ff, d);
+            if (hp.enc_mlp_bias) {
+                GET_F32(b.ff1_gate_b, lname("enc.blocks.%d.ff1.gate_proj.bias", i), ff);
+                GET_F32(b.ff1_up_b, lname("enc.blocks.%d.ff1.up_proj.bias", i), ff);
+                GET_F32(b.ff1_down_b, lname("enc.blocks.%d.ff1.down_proj.bias", i), d);
+                GET_F32(b.ff2_gate_b, lname("enc.blocks.%d.ff2.gate_proj.bias", i), ff);
+                GET_F32(b.ff2_up_b, lname("enc.blocks.%d.ff2.up_proj.bias", i), ff);
+                GET_F32(b.ff2_down_b, lname("enc.blocks.%d.ff2.down_proj.bias", i), d);
+            }
+
+            GET_F32(b.norm_attn_w, lname("enc.blocks.%d.norm_attn.weight", i), d);
+            GET_LIN(b.attn_q_w, lname("enc.blocks.%d.attn.linear_q.weight", i), d, d);
+            GET_LIN(b.attn_k_w, lname("enc.blocks.%d.attn.linear_k.weight", i), d, d);
+            GET_LIN(b.attn_v_w, lname("enc.blocks.%d.attn.linear_v.weight", i), d, d);
+            GET_LIN(b.attn_out_w, lname("enc.blocks.%d.attn.linear_out.weight", i), d, d);
+            if (hp.enc_attn_out_bias) {
+                GET_F32(b.attn_out_b, lname("enc.blocks.%d.attn.linear_out.bias", i), d);
+            }
+            GET_F32(b.attn_q_norm, lname("enc.blocks.%d.attn.q_norm.weight", i), hd);
+            GET_F32(b.attn_k_norm, lname("enc.blocks.%d.attn.k_norm.weight", i), hd);
+
+            GET_F32(b.norm_conv_w, lname("enc.blocks.%d.norm_conv.weight", i), d);
+            GET_LIN(b.conv_pw1_w, lname("enc.blocks.%d.conv.pointwise1.weight", i), d, 2 * d);
+            GET_CONV(b.conv_dw_w, lname("enc.blocks.%d.conv.depthwise.weight", i), kc, 1, d);
+            GET_LIN(b.conv_pw2_w, lname("enc.blocks.%d.conv.pointwise2.weight", i), d, d);
+            if (hp.enc_conv_bias) {
+                GET_F32(b.conv_pw1_b, lname("enc.blocks.%d.conv.pointwise1.bias", i), 2 * d);
+                GET_F32(b.conv_dw_b, lname("enc.blocks.%d.conv.depthwise.bias", i), d);
+                GET_F32(b.conv_pw2_b, lname("enc.blocks.%d.conv.pointwise2.bias", i), d);
+            }
+            GET_F32(b.conv_bn_w, lname("enc.blocks.%d.conv.bn.weight", i), d);
+            GET_F32(b.conv_bn_b, lname("enc.blocks.%d.conv.bn.bias", i), d);
+            GET_F32(b.conv_bn_rm, lname("enc.blocks.%d.conv.bn.running_mean", i), d);
+            GET_F32(b.conv_bn_rv, lname("enc.blocks.%d.conv.bn.running_var", i), d);
+        }
+        GET_F32(w.enc_final_norm, "enc.final_norm.weight", d);
     }
-    GET_LIN(w.pre_encode.out_w, "enc.pre_encode.out.weight", C * freq, d);
-    GET_F32(w.pre_encode.out_b, "enc.pre_encode.out.bias", d);
-
-    // ----- encoder blocks -----
-    w.blocks.assign(hp.enc_n_layers, EncBlock{});
-    for (int i = 0; i < hp.enc_n_layers; ++i) {
-        auto & b = w.blocks[i];
-        GET_F32(b.norm_ff1_w, lname("enc.blocks.%d.norm_ff1.weight", i), d);
-        GET_LIN(b.ff1_gate_w, lname("enc.blocks.%d.ff1.gate_proj.weight", i), d, ff);
-        GET_LIN(b.ff1_up_w, lname("enc.blocks.%d.ff1.up_proj.weight", i), d, ff);
-        GET_LIN(b.ff1_down_w, lname("enc.blocks.%d.ff1.down_proj.weight", i), ff, d);
-        GET_F32(b.norm_ff2_w, lname("enc.blocks.%d.norm_ff2.weight", i), d);
-        GET_LIN(b.ff2_gate_w, lname("enc.blocks.%d.ff2.gate_proj.weight", i), d, ff);
-        GET_LIN(b.ff2_up_w, lname("enc.blocks.%d.ff2.up_proj.weight", i), d, ff);
-        GET_LIN(b.ff2_down_w, lname("enc.blocks.%d.ff2.down_proj.weight", i), ff, d);
-        if (hp.enc_mlp_bias) {
-            GET_F32(b.ff1_gate_b, lname("enc.blocks.%d.ff1.gate_proj.bias", i), ff);
-            GET_F32(b.ff1_up_b, lname("enc.blocks.%d.ff1.up_proj.bias", i), ff);
-            GET_F32(b.ff1_down_b, lname("enc.blocks.%d.ff1.down_proj.bias", i), d);
-            GET_F32(b.ff2_gate_b, lname("enc.blocks.%d.ff2.gate_proj.bias", i), ff);
-            GET_F32(b.ff2_up_b, lname("enc.blocks.%d.ff2.up_proj.bias", i), ff);
-            GET_F32(b.ff2_down_b, lname("enc.blocks.%d.ff2.down_proj.bias", i), d);
-        }
-
-        GET_F32(b.norm_attn_w, lname("enc.blocks.%d.norm_attn.weight", i), d);
-        GET_LIN(b.attn_q_w, lname("enc.blocks.%d.attn.linear_q.weight", i), d, d);
-        GET_LIN(b.attn_k_w, lname("enc.blocks.%d.attn.linear_k.weight", i), d, d);
-        GET_LIN(b.attn_v_w, lname("enc.blocks.%d.attn.linear_v.weight", i), d, d);
-        GET_LIN(b.attn_out_w, lname("enc.blocks.%d.attn.linear_out.weight", i), d, d);
-        if (hp.enc_attn_out_bias) {
-            GET_F32(b.attn_out_b, lname("enc.blocks.%d.attn.linear_out.bias", i), d);
-        }
-        GET_F32(b.attn_q_norm, lname("enc.blocks.%d.attn.q_norm.weight", i), hd);
-        GET_F32(b.attn_k_norm, lname("enc.blocks.%d.attn.k_norm.weight", i), hd);
-
-        GET_F32(b.norm_conv_w, lname("enc.blocks.%d.norm_conv.weight", i), d);
-        GET_LIN(b.conv_pw1_w, lname("enc.blocks.%d.conv.pointwise1.weight", i), d, 2 * d);
-        GET_CONV(b.conv_dw_w, lname("enc.blocks.%d.conv.depthwise.weight", i), kc, 1, d);
-        GET_LIN(b.conv_pw2_w, lname("enc.blocks.%d.conv.pointwise2.weight", i), d, d);
-        if (hp.enc_conv_bias) {
-            GET_F32(b.conv_pw1_b, lname("enc.blocks.%d.conv.pointwise1.bias", i), 2 * d);
-            GET_F32(b.conv_dw_b, lname("enc.blocks.%d.conv.depthwise.bias", i), d);
-            GET_F32(b.conv_pw2_b, lname("enc.blocks.%d.conv.pointwise2.bias", i), d);
-        }
-        GET_F32(b.conv_bn_w, lname("enc.blocks.%d.conv.bn.weight", i), d);
-        GET_F32(b.conv_bn_b, lname("enc.blocks.%d.conv.bn.bias", i), d);
-        GET_F32(b.conv_bn_rm, lname("enc.blocks.%d.conv.bn.running_mean", i), d);
-        GET_F32(b.conv_bn_rv, lname("enc.blocks.%d.conv.bn.running_var", i), d);
-    }
-    GET_F32(w.enc_final_norm, "enc.final_norm.weight", d);
 
     // ----- decoder -----
     GET_LIN(w.enc_dec_proj, "enc_dec_proj.weight", d, D);
