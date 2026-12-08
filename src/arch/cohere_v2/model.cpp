@@ -547,12 +547,12 @@ transcribe_status init_context(transcribe_model *                model,
 constexpr float kBoostScore = 10.0f;
 
 // The boost only helps once the model has begun a term, and the model often
-// spells a heard term the common way ("Tori" for "Tauri"). After decoding, a
+// spells a heard term the common way ("Grok" for "Groq"). After decoding, a
 // word this close to a term is swapped for it when the decoder scores the
 // swapped transcript higher, counting the bonus the boost gives the term.
 constexpr double kRespellMinSimilarity = 0.7;
 
-struct Respelling {
+struct respell_term {
     std::string          text;    // the term as written
     std::string          key;     // its normalize_ctc_text
     std::vector<int32_t> ids;     // its tokens
@@ -567,7 +567,7 @@ struct RunConfig {
     int                       cap     = 0;  // total sequence cap (prompt included)
     ggml_type                 kv_type = GGML_TYPE_F32;
     transcribe::PhraseBoost   boost;        // run_params vocabulary; empty = plain greedy
-    std::vector<Respelling>   respell;      // its single-word terms
+    std::vector<respell_term> respell;      // its single-word terms
 
     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
 };
@@ -673,8 +673,8 @@ transcribe_status make_run_config(CohereV2Session *             s,
         if (lead < ids.size()) {
             phrases.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(lead), ids.end());
             const std::string term = params->vocabulary[i];
-            const std::string key  = normalize_ctc_text(term, false, "");
-            if (!key.empty() && n_code_points(key) == n_code_points(term)) {
+            const std::string key  = normalize_ctc_text(term, true, "");
+            if (!key.empty() && key.find(' ') == std::string::npos && n_code_points(key) == n_code_points(term)) {
                 rc.respell.push_back({ term, key, ids, kBoostScore * static_cast<double>(ids.size() - lead - 1) });
             }
         }
@@ -948,13 +948,13 @@ struct StreamOut {
 };
 
 struct DecodeRequest {
-    const std::vector<int32_t> *    prompt    = nullptr;
-    const transcribe::PhraseBoost * boost     = nullptr;
-    const std::vector<Respelling> * respell   = nullptr;
-    int                             cap       = 0;
-    ggml_type                       kv_type   = GGML_TYPE_F32;
-    DumpLevel                       dump      = DumpLevel::None;  // single stream only
-    bool                            long_form = false;
+    const std::vector<int32_t> *      prompt    = nullptr;
+    const transcribe::PhraseBoost *   boost     = nullptr;
+    const std::vector<respell_term> * respell   = nullptr;
+    int                               cap       = 0;
+    ggml_type                         kv_type   = GGML_TYPE_F32;
+    DumpLevel                         dump      = DumpLevel::None;  // single stream only
+    bool                              long_form = false;
 };
 
 KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
@@ -1017,42 +1017,43 @@ double forced_logprob(CohereV2Session *            s,
     return sum;
 }
 
-// Swaps near spellings of dictionary terms in `gen` (see Respelling).
-void respell_stream(CohereV2Session *      s,
+// Swaps near spellings of dictionary terms in `gen` (see respell_term).
+// Returns false when the caller asked to stop.
+bool respell_stream(CohereV2Session *      s,
                     CohereV2Model *        m,
                     KvCache *              c,
                     const DecodeRequest &  req,
                     std::vector<int32_t> & gen) {
-    struct Cand {
-        size_t             a, b;  // the word's letter tokens [a, b)
-        const Respelling * term;
+    struct candidate {
+        size_t               a, b;  // the word's letter tokens [a, b)
+        const respell_term * term;
     };
 
     const auto starts_word = [&](int32_t id) {
         return m->text.token(id).rfind("\xE2\x96\x81", 0) == 0;
     };
-    std::vector<Cand> cands;
+    std::vector<candidate> cands;
     for (size_t a = 0; a < gen.size();) {
         size_t end = a + 1;
         while (end < gen.size() && !starts_word(gen[end])) {
             ++end;
         }
         size_t b = end;
-        while (b > a + 1 && normalize_ctc_text(m->text.token(gen[b - 1]), false, "").empty()) {
+        while (b > a + 1 && normalize_ctc_text(m->text.token(gen[b - 1]), true, "").empty()) {
             --b;
         }
         const std::string word = py_strip(m->text.decode(gen.data() + a, b - a));
-        const std::string key  = normalize_ctc_text(word, false, "");
+        const std::string key  = normalize_ctc_text(word, true, "");
         if (starts_word(gen[a]) && !key.empty() && n_code_points(key) == n_code_points(word)) {
-            const Respelling * best = nullptr;
-            double             sim  = kRespellMinSimilarity;
+            const respell_term * best = nullptr;
+            double               sim  = kRespellMinSimilarity;
             for (const auto & t : *req.respell) {
                 if (word == t.text) {
                     best = nullptr;
                     break;
                 }
                 const double v = respelling_similarity(key, t.key);
-                if (v >= sim) {
+                if (v > sim || (best == nullptr && v == sim)) {
                     best = &t;
                     sim  = v;
                 }
@@ -1064,7 +1065,10 @@ void respell_stream(CohereV2Session *      s,
         a = end;
     }
     if (cands.empty()) {
-        return;
+        return true;
+    }
+    if (s->poll_abort()) {
+        return false;
     }
     double base = forced_logprob(s, m, c, *req.prompt, gen, req.cap);
     // Right to left, so the offsets of the words before stay valid.
@@ -1072,12 +1076,16 @@ void respell_stream(CohereV2Session *      s,
         std::vector<int32_t> alt(gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(it->a));
         alt.insert(alt.end(), it->term->ids.begin(), it->term->ids.end());
         alt.insert(alt.end(), gen.begin() + static_cast<std::ptrdiff_t>(it->b), gen.end());
+        if (s->poll_abort()) {
+            return false;
+        }
         const double score = forced_logprob(s, m, c, *req.prompt, alt, req.cap);
         if (score - base + it->term->credit > 0.0) {
             gen.swap(alt);
             base = score;
         }
     }
+    return true;
 }
 
 // Runs the prompt prefill and greedy steps for every stream (encs[i] ->
@@ -1324,8 +1332,8 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
     if (req.respell != nullptr && !req.respell->empty()) {
         for (int b = 0; b < B; ++b) {
-            if (outs[b].eos) {
-                respell_stream(s, m, streams[b].cache, req, outs[b].generated);
+            if (outs[b].eos && !respell_stream(s, m, streams[b].cache, req, outs[b].generated)) {
+                return TRANSCRIBE_ERR_ABORTED;
             }
         }
     }

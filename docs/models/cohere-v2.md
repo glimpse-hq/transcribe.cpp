@@ -178,7 +178,7 @@ output (the decoder is very confident) and 16 starts rewriting common words
 ("I am" to "Ian").
 
 The boost cannot help when the model spells a heard term the common way from
-its first token ("Tori" for "Tauri"). So after decoding, a word whose
+its first token ("Grok" for "Groq"). So after decoding, a word whose
 case-folded spelling is within 70% edit similarity of a single-word term (same
 first letter, neither a prefix of the other, so inflections stay) is swapped
 for the term when a teacher-forced decoder pass scores the swapped transcript
@@ -186,9 +186,9 @@ higher, counting the +10 per token the boost would have given the term. This
 runs only when such a word exists, costing one decoder pass per candidate.
 
 On a private set of 273 dictations containing four uncommon names and 600
-that contain none of them, the nano model spells the terms right in 112 of
+that contain none of them, the nano model spells the terms right in 117 of
 122 cases with boosting and respelling (102 with boosting alone, 2 without),
-inserts a term where none was spoken 3 times, and changes 1 of 31,836 words in
+inserts a term where none was spoken 4 times, and changes 1 of 31,836 words in
 the other recordings. Respelling changes none of 19,038 words on 1,000
 LibriSpeech test-clean and test-other clips with 30 product names as the
 vocabulary. With a 30-term adversarial vocabulary on 500 LibriSpeech
