@@ -1166,6 +1166,35 @@ std::string normalize_ctc_text(const std::string & text, bool keep_spaces, const
     return out;
 }
 
+double respelling_similarity(const std::string & word, const std::string & term) {
+    const std::vector<uint32_t> a = to_cps(word);
+    const std::vector<uint32_t> b = to_cps(term);
+    if (a.empty() || b.empty() || a[0] != b[0]) {
+        return 0.0;
+    }
+    if (a == b) {
+        return 1.0;
+    }
+    const size_t n = std::min(a.size(), b.size());
+    if (std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin())) {
+        return 0.0;
+    }
+    std::vector<size_t> row(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) {
+        row[j] = j;
+    }
+    for (size_t i = 1; i <= a.size(); ++i) {
+        size_t diag = row[0];
+        row[0]      = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            const size_t up = row[j];
+            row[j]          = std::min({ row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] != b[j - 1] ? 1 : 0) });
+            diag            = up;
+        }
+    }
+    return 1.0 - static_cast<double>(row[b.size()]) / static_cast<double>(std::max(a.size(), b.size()));
+}
+
 bool is_chinese_or_japanese_script(const std::string & text) {
     size_t letters = 0, cjk = 0;
     for (size_t i = 0; i < text.size();) {

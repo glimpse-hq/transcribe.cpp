@@ -120,6 +120,12 @@ class TextProcessor {
 // "auto" or "" (None).
 std::string normalize_ctc_text(const std::string & text, bool keep_spaces, const std::string & language);
 
+// How close `word` is to `term` (both normalize_ctc_text keys) as a
+// misspelling of it: 1 - edit distance / longer length over code points; 0
+// when the first characters differ or one is a prefix of the other (an
+// inflected form already holds the term).
+double respelling_similarity(const std::string & word, const std::string & term);
+
 // `_is_chinese_or_japanese_script(text)`.
 bool is_chinese_or_japanese_script(const std::string & text);
 
