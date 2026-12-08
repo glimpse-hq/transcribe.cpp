@@ -207,6 +207,16 @@ def case_list(case, key: str) -> list[str]:
     return list(value)
 
 
+def selected_cases(args: argparse.Namespace, cases: list) -> set[str]:
+    """The --case ids, or an empty set for every case. Exits on an id the
+    manifest does not list, so a typo cannot select nothing and pass."""
+    only = set(getattr(args, "case", None) or [])
+    unknown = only - {case_id(case) for case in cases}
+    if unknown:
+        raise SystemExit(f"error: unknown --case {', '.join(sorted(unknown))}")
+    return only
+
+
 def case_is_diagnostic(case) -> bool:
     """A dict case with `"diagnostic": true` is evidence, not a gate (e.g. a
     reference run in another compute dtype): `ref` regenerates it, while
@@ -601,7 +611,7 @@ def cmd_ref(args: argparse.Namespace) -> int:
     env_dir = manifest_env_dir(repo, manifest, args.family)
 
     cases = manifest.get("cases", ["jfk"])
-    only = set(getattr(args, "case", None) or [])
+    only = selected_cases(args, cases)
     for case in cases:
         case_name = case_id(case)
         if only and case_name not in only:
@@ -702,7 +712,7 @@ def cmd_cpp(args: argparse.Namespace) -> int:
         repo, args.family, slug, variant=variant)
 
     cases = manifest.get("cases", ["jfk"])
-    only = set(getattr(args, "case", None) or [])
+    only = selected_cases(args, cases)
     for case in cases:
         case_name = case_id(case)
         if only and case_name not in only:
@@ -921,8 +931,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     word_results: list[dict[str, Any]] = []
     cmd_log: list[dict[str, Any]] = []
 
+    only = selected_cases(args, cases)
     for case in cases:
-        case_name = case_audio(case)
+        case_name = case_id(case)
+        if only and case_name not in only:
+            continue
+        if skip_diagnostic(args, case, case_name):
+            continue
         cpp_dir = repo / "build" / "validate" / args.family / variant / case_name / "cpp"
         ref_dir = repo / "build" / "validate" / args.family / variant / case_name / "ref"
 
@@ -1183,7 +1198,7 @@ def cmd_mel(args: argparse.Namespace) -> int:
     cases = manifest.get("cases", ["jfk"])
     all_passed = True
 
-    only = set(getattr(args, "case", None) or [])
+    only = selected_cases(args, cases)
     for case in cases:
         case_name = case_id(case)
         if only and case_name not in only:

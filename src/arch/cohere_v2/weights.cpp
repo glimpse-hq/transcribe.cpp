@@ -324,6 +324,21 @@ transcribe_status read_hparams(const gguf_context * g, HParams & hp) {
             return TRANSCRIBE_ERR_GGUF;
         }
     }
+    {
+        const auto in_vocab = [&](int32_t id) {
+            return id >= 0 && id < hp.vocab_size;
+        };
+        bool ok = in_vocab(hp.prompt_auto_language_id);
+        for (const auto * ids : { &hp.prompt_prefix_ids, &hp.prompt_language_ids, &hp.prompt_style_ids }) {
+            for (const int32_t id : *ids) {
+                ok = ok && in_vocab(id);
+            }
+        }
+        if (!ok) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: prompt token id outside the vocabulary", kTag);
+            return TRANSCRIBE_ERR_GGUF;
+        }
+    }
     if (hp.ctc_layer < 0 || hp.ctc_layer >= hp.enc_n_layers || hp.wbh_layer < 0 || hp.wbh_layer >= hp.enc_n_layers ||
         hp.ctc_n_classes <= 0 || hp.ctc_blank_id != hp.ctc_n_classes - 1 || hp.wbh_hidden <= 0 || hp.wbh_kernel <= 0 ||
         (hp.wbh_kernel % 2) == 0 || hp.wbh_mel_kernel <= 0 || (hp.wbh_mel_kernel % 2) == 0 ||
