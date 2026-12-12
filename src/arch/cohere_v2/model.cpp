@@ -1148,6 +1148,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
     // Phrase boosting: the boosted argmax of one logits row, which also moves
     // that stream's automaton.
+    const bool         vulkan   = m->plan.primary_kind == BackendKind::Vulkan;
     const bool         boosting = req.boost != nullptr && !req.boost->empty();
     std::vector<int>   boost_state(B, transcribe::PhraseBoost::root);
     std::vector<float> row(boosting ? static_cast<size_t>(hp.vocab_size) : 0);
@@ -1165,6 +1166,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     {
         DecodeOptions opt;
         opt.n_tok         = P;
+        opt.skip_argmax   = vulkan && boosting;
         opt.force_vec_dot = force_for(P, B);
         opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
         opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
@@ -1186,8 +1188,10 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         if (single && req.long_form && req.dump != DumpLevel::None) {
             transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
         }
-        std::vector<int32_t> am(static_cast<size_t>(P) * B);
-        ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        std::vector<int32_t> am(opt.skip_argmax ? 0 : static_cast<size_t>(P) * B);
+        if (dg.argmax) {
+            ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        }
         for (int b = 0; b < B; ++b) {
             next[b] = boosting ? boosted_pick(dg.logits, b * P + (P - 1), b) : am[static_cast<size_t>(b) * P + (P - 1)];
             streams[b].n_past = P;
@@ -1232,6 +1236,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         const int     nb = static_cast<int>(act.size());
         DecodeOptions opt;
         opt.n_tok         = 1;
+        opt.skip_argmax   = vulkan && boosting;
         opt.force_vec_dot = force_for(1, nb);
         DecodeGraph dg;
         if (static_steps) {
@@ -1248,9 +1253,11 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             }
             win = std::min(win, req.cap);
             if (sg.graph == nullptr || sg_active != active || need > sg_window) {
-                opt.static_kv     = req.cap;
-                opt.static_window = win;
-                sg_window         = win;
+                opt.share_position = vulkan && nb == 1 &&
+                                     static_cast<int64_t>(hp.dec_head_dim) * hp.dec_n_kv_heads <= INT32_MAX / req.cap;
+                opt.static_kv      = req.cap;
+                opt.static_window  = win;
+                sg_window          = win;
                 if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
                     return st;
                 }
@@ -1305,7 +1312,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                                              2, kTag);
         }
         std::vector<int32_t> am(static_cast<size_t>(nb));
-        ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        if (dg.argmax) {
+            ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        }
         if (boosting) {
             for (int i = 0; i < nb; ++i) {
                 am[i] = boosted_pick(dg.logits, i, active[i]);
