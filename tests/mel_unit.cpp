@@ -290,6 +290,44 @@ void test_hamming_window() {
     CHECK_NEAR(sum, 216.0, 1e-12);  // 0.54 * N: the cosine term cancels
 }
 
+void test_power_of_two_spectrum() {
+    for (int n : { 16, 64, 512 }) {
+        auto cfg  = parakeet_config();
+        cfg.n_fft = cfg.win_length = cfg.hop_length = n;
+        cfg.pad_mode                                = "none";
+        cfg.normalize                               = "none";
+        cfg.pre_emphasis                            = 0.0f;
+        cfg.log_clamp_min                           = 1e-10f;
+        cfg.num_mels                                = n / 2 + 1;
+        // An identity filterbank exposes every log-power bin.
+        cfg.filterbank.assign(cfg.num_mels * cfg.num_mels, 0.0f);
+        for (int k = 0; k < cfg.num_mels; ++k) {
+            cfg.filterbank[k * cfg.num_mels + k] = 1.0f;
+        }
+        transcribe::MelFrontend mf(cfg);
+        std::vector<float>      pcm(n);
+        for (int i = 0; i < n; ++i) {
+            pcm[i] = static_cast<float>((i * i + 13 * i) % 37 - 18) / 19.0f;
+        }
+        std::vector<float> out;
+        int                bins = 0, frames = 0;
+        CHECK(mf.compute(pcm.data(), pcm.size(), out, bins, frames, 1) == TRANSCRIBE_OK);
+        CHECK(bins == cfg.num_mels && frames == 1 && out.size() == static_cast<size_t>(cfg.num_mels));
+        for (int k = 0; k < cfg.num_mels; ++k) {
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double angle  = -2.0 * M_PI * k * i / n;
+                const double sample = pcm[i] * mf.window()[i];
+                re += sample * std::cos(angle);
+                im += sample * std::sin(angle);
+            }
+            const double expected = std::log(std::max(re * re + im * im, 1e-10));
+            CHECK(std::isfinite(out.at(k)));
+            CHECK_NEAR(out.at(k), expected, 2e-5);
+        }
+    }
+}
+
 void test_sentence_mean() {
     // 1 kHz sine, 1 s, through the full sentence_mean pipeline.
     std::vector<float> pcm(16000);
@@ -353,6 +391,7 @@ int main() {
     test_n_frames_for();
     test_drop_nemo_padding_frame();
     test_hamming_window();
+    test_power_of_two_spectrum();
     test_sentence_mean();
 
     if (g_failures > 0) {

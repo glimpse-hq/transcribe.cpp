@@ -237,11 +237,11 @@ void mixed_radix_fft_f32(float * in, int N, const float * cos_lut, const float *
 }
 
 #ifndef __APPLE__
-struct Radix2Plan {
+struct radix2_plan {
     std::vector<int>    reversed;
     std::vector<double> twiddles;
 
-    explicit Radix2Plan(int n) : reversed(n), twiddles(2 * n) {
+    explicit radix2_plan(int n) : reversed(n), twiddles(2 * n) {
         for (int i = 1; i < n; ++i) {
             reversed[i] = (reversed[i / 2] >> 1) | ((i & 1) * (n / 2));
         }
@@ -356,7 +356,7 @@ MelFrontend::MelFrontend(const MelConfig & cfg) : cfg_(cfg) {
     }
 
     // Sin/cos LUT for the mixed-radix FFT. Only the non-pow2 path
-    // consumes it; pow2 sizes go through Radix2Plan (non-Apple) or vDSP
+    // consumes it; pow2 sizes go through radix2_plan (non-Apple) or vDSP
     // (Apple), both of which carry their own twiddle factors.
     const bool n_fft_is_pow2 = ((cfg.n_fft > 0) && ((cfg.n_fft & (cfg.n_fft - 1)) == 0));
     if (!n_fft_is_pow2) {
@@ -537,7 +537,7 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     //     no-BLAS CPUs.
     //   pow2 (Parakeet, Cohere): FFT worker writes shared power[], then a
     //     post-pass does matmul + log via cblas_sgemm (much faster than a
-    //     per-frame scalar matmul). vDSP / Radix2Plan are fp64-native, so
+    //     per-frame scalar matmul). vDSP / radix2_plan are fp64-native, so
     //     the fp64 power[] avoids cast traffic.
     //
     // log mode (whisper_mode): per_utterance writes log10(max(x, 1e-10));
@@ -684,8 +684,8 @@ transcribe_status MelFrontend::compute(const float *        pcm,
         };
         run_threaded(worker);
 #else
-        const Radix2Plan plan(n_fft);
-        auto             worker = [&](int tid) {
+        const radix2_plan plan(n_fft);
+        auto              worker = [&](int tid) {
             std::vector<double> frame(2 * static_cast<size_t>(n_fft));
             for (int t = n_frames * tid / stft_threads, end = n_frames * (tid + 1) / stft_threads; t < end; ++t) {
                 const size_t start = static_cast<size_t>(t) * static_cast<size_t>(hop);
