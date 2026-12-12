@@ -155,15 +155,25 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
         ggml_set_input(dg.causal_mask);
     }
     if (opt.static_kv > 0) {
-        dg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
-        ggml_set_input(dg.rope_pos);
+        if (!opt.share_position) {
+            dg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
+            ggml_set_input(dg.rope_pos);
+        }
         for (int s = 0; s < B; ++s) {
-            ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
-            ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
+            const auto    type = opt.share_position ? GGML_TYPE_I32 : GGML_TYPE_I64;
+            ggml_tensor * vi   = ggml_new_tensor_1d(ctx, type, static_cast<int64_t>(hd) * Hkv);
+            ggml_tensor * ki;
+            if (opt.share_position) {
+                // The first V index is also the K row and rotary position.
+                ki          = ggml_view_1d(ctx, vi, 1, 0);
+                dg.rope_pos = ki;
+            } else {
+                ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+                ggml_set_input(ki);
+            }
             const int     nc = streams[s].cache->n_ctx;
             const int     wn = opt.static_window > 0 ? std::min(opt.static_window, nc) : nc;
             ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wn, 1);
-            ggml_set_input(ki);
             ggml_set_input(vi);
             ggml_set_input(km);
             dg.k_idx.push_back(ki);
@@ -328,9 +338,11 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
     if (opt.dumps_decoder) {
         keep(dg.logits, "dec.logits_raw");
     }
-    dg.argmax = ggml_argmax(ctx, dg.logits);
-    ggml_set_output(dg.argmax);
-    ggml_build_forward_expand(dg.graph, dg.argmax);
+    if (!opt.skip_argmax) {
+        dg.argmax = ggml_argmax(ctx, dg.logits);
+        ggml_set_output(dg.argmax);
+    }
+    ggml_build_forward_expand(dg.graph, dg.argmax ? dg.argmax : dg.logits);
     for (auto & kv : dg.dumps) {
         ggml_build_forward_expand(dg.graph, kv.second);
     }
@@ -371,26 +383,33 @@ void fill_static_step_inputs(const DecodeGraph &            dg,
                              const HParams &                hp,
                              const std::vector<DecStream> & streams,
                              const std::vector<int32_t> &   tokens) {
-    const int            B   = static_cast<int>(streams.size());
-    const int            hd  = hp.dec_head_dim;
-    const int            Hkv = hp.dec_n_kv_heads;
-    std::vector<int32_t> pos(B);
-    for (int s = 0; s < B; ++s) {
-        pos[s] = streams[s].n_past;
-    }
+    const int B   = static_cast<int>(streams.size());
+    const int hd  = hp.dec_head_dim;
+    const int Hkv = hp.dec_n_kv_heads;
     ggml_backend_tensor_set(dg.tokens, tokens.data(), 0, tokens.size() * sizeof(int32_t));
-    ggml_backend_tensor_set(dg.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
-    std::vector<int64_t> vi(static_cast<size_t>(hd) * Hkv);
-    for (int s = 0; s < B; ++s) {
-        const int     p = streams[s].n_past;
-        const int     N = streams[s].cache->n_ctx;
-        const int64_t k = p;
-        ggml_backend_tensor_set(dg.k_idx[s], &k, 0, sizeof(k));
-        // self_v [n_ctx, hd, Hkv]: element (p, j) at p + n_ctx * j.
-        for (size_t j = 0; j < vi.size(); ++j) {
-            vi[j] = p + static_cast<int64_t>(N) * static_cast<int64_t>(j);
+    const auto count = static_cast<size_t>(hd) * Hkv;
+    if (dg.v_idx.front()->type == GGML_TYPE_I32) {
+        std::vector<int32_t> vi(count);
+        for (size_t j = 0; j < count; ++j) {
+            vi[j] = static_cast<int32_t>(streams[0].n_past + streams[0].cache->n_ctx * j);
         }
-        ggml_backend_tensor_set(dg.v_idx[s], vi.data(), 0, vi.size() * sizeof(int64_t));
+        ggml_backend_tensor_set(dg.v_idx[0], vi.data(), 0, count * sizeof(int32_t));
+    } else {
+        std::vector<int32_t> pos(B);
+        std::vector<int64_t> vi(count);
+        for (int s = 0; s < B; ++s) {
+            pos[s]          = streams[s].n_past;
+            const int64_t k = pos[s];
+            ggml_backend_tensor_set(dg.k_idx[s], &k, 0, sizeof(k));
+            for (size_t j = 0; j < count; ++j) {
+                vi[j] = k + static_cast<int64_t>(streams[s].cache->n_ctx) * static_cast<int64_t>(j);
+            }
+            ggml_backend_tensor_set(dg.v_idx[s], vi.data(), 0, count * sizeof(int64_t));
+        }
+        ggml_backend_tensor_set(dg.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+    }
+    for (int s = 0; s < B; ++s) {
+        const int          p = streams[s].n_past;
         const int          W = static_cast<int>(dg.kv_mask[s]->ne[0]);  // the static window
         std::vector<float> m(static_cast<size_t>(W));
         for (int i = 0; i < W; ++i) {

@@ -41,7 +41,7 @@ struct DecStream {
 };
 
 struct DecodeOptions {
-    int  n_tok         = 1;  // new tokens per stream (all streams share n_past when n_tok > 1)
+    int  n_tok          = 1;  // new tokens per stream (all streams share n_past when n_tok > 1)
     // Feed every projection a padded-stride (non-contiguous) view of its
     // activations, which makes ggml-cpu skip llamafile sgemm and take its
     // per-element vec_dot path. Where llamafile is built in, its F32 sgemm
@@ -52,9 +52,11 @@ struct DecodeOptions {
     // multi-stream steps with fewer than 4 tokens per stream on the CPU
     // backend when that split exists; prefill (>= 4 rows per stream) takes
     // the same kernel alone and batched. Values are otherwise unaffected.
-    bool force_vec_dot = false;
-    bool dumps_decoder = false;  // prefill dumps: token_emb, block outs, out_before_head, logits_raw
-    bool dumps_full    = false;  // + dec.block.<i>.mlp.swiglu
+    bool force_vec_dot  = false;
+    bool skip_argmax    = false;
+    bool share_position = false;
+    bool dumps_decoder  = false;  // prefill dumps: token_emb, block outs, out_before_head, logits_raw
+    bool dumps_full     = false;  // + dec.block.<i>.mlp.swiglu
     // GPU greedy steps (n_tok == 1): a step graph whose shapes do not depend
     // on the position, so one graph serves every step of a decode (built and
     // allocated once, inputs refilled per step). The new K row and V column
@@ -66,12 +68,12 @@ struct DecodeOptions {
     // (its own f32 cos / sin) instead of the torch-formula tables: GPU
     // backends only. The CPU keeps the exact-length per-step graph (the
     // reference-dtype parity path).
-    int  static_kv     = 0;
+    int  static_kv      = 0;
     // static_kv graphs: attend over the first static_window cache rows only
     // (0 = the whole cache). The caller picks a power-of-two window covering
     // every stream's n_past + 1 and rebuilds the step graph when it grows; the
     // rows past n_past are masked, so only the reduction length changes.
-    int  static_window = 0;
+    int  static_window  = 0;
 };
 
 struct DecodeGraph {
@@ -84,7 +86,7 @@ struct DecodeGraph {
     ggml_tensor * argmax      = nullptr;  // [n_tok * B] i32
 
     // static_kv graphs: the RoPE positions (i32 [B]) and, per stream, the K
-    // row index (i64 [1]), the V element indices (i64 [hd * n_kv_heads]) and
+    // row index [1], the V element indices [hd * n_kv_heads] and
     // the self-attention mask [n_ctx, 1].
     ggml_tensor *              rope_pos = nullptr;
     std::vector<ggml_tensor *> k_idx, v_idx, kv_mask;
