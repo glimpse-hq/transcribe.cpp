@@ -13,21 +13,17 @@
 
 #include "decoder.h"
 
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"  // ggml_threadpool_params_default (rest via registry)
+#include "ggml.h"
 #include "parakeet.h"
+#include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-log.h"
 #include "transcribe-repetition-guard.h"
 #include "weights.h"
-
-// ggml-backend.h, not ggml-cpu.h: under GGML_BACKEND_DL the CPU backend
-// is a loadable module, so backend-specific entry points must be reached
-// through the registry (ggml_backend_init_by_type / get_proc_address),
-// never by direct link-time reference.
-#include "ggml-alloc.h"
-#include "ggml-backend.h"
-#include "ggml-cpu.h"  // ggml_threadpool_params_default (rest via registry)
-#include "ggml.h"
 
 #include <thread>
 
@@ -168,7 +164,7 @@ bool build_joint_weight(HostJoint &         j,
 
     // CPU backend used ONLY to allocate the resident weight buffer —
     // never graph_compute'd, so it carries no per-step state.
-    j.w_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    j.w_backend = open_cpu_backend();
     if (j.w_backend == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml CPU backend init failed");
         return fail();
@@ -258,7 +254,7 @@ bool build_pred_weights(HostPredictor & p, const std::vector<ParakeetPredictor::
     };
 
     // Alloc-only backend (never graph_compute'd), mirroring HostJoint::w_backend.
-    p.lstm_w_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    p.lstm_w_backend = open_cpu_backend();
     if (p.lstm_w_backend == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml CPU backend init failed (pred)");
         return fail();
@@ -564,7 +560,7 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
     g.H = H;
     g.L = L;
 
-    g.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    g.backend = open_cpu_backend();
     if (g.backend == nullptr) {
         return fail();
     }

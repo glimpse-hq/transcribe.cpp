@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace transcribe {
@@ -21,14 +22,30 @@ struct CoreMLProgram {
     int            capacity_out = 0;
 };
 
+struct CoreMLPrograms {
+    std::mutex                 mutex;
+    std::vector<CoreMLProgram> entries;
+
+    CoreMLProgram select(int frames, int frames_out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const CoreMLProgram *       best = &entries.front();
+        for (const auto & p : entries) {
+            if (p.capacity < best->capacity && frames <= p.capacity && frames_out <= p.capacity_out) {
+                best = &p;
+            }
+        }
+        return *best;
+    }
+};
+
 struct CoreMLEncoder {
-    std::vector<CoreMLProgram> programs;  // ascending capacity, the default function last
-    MLMultiArray *             length       = nil;
-    int                        n_mels       = 0;
-    int                        capacity     = 0;
-    int                        d_model      = 0;
-    int                        subsampling  = 0;
-    int                        capacity_out = 0;
+    std::shared_ptr<CoreMLPrograms> programs     = std::make_shared<CoreMLPrograms>();
+    MLMultiArray *                  length       = nil;
+    int                             n_mels       = 0;
+    int                             capacity     = 0;
+    int                             d_model      = 0;
+    int                             subsampling  = 0;
+    int                             capacity_out = 0;
 };
 
 static void log_error(const char * operation, NSError * error) {
@@ -79,6 +96,47 @@ static bool make_program(MLModel *       model,
     return true;
 }
 
+// Keep the model alive during each compile: Core ML can block its release until that compile returns.
+static void load_short_programs(std::weak_ptr<CoreMLPrograms> weak,
+                                NSURL *                       url,
+                                MLModelConfiguration *        config,
+                                NSString *                    functions,
+                                int                           n_mels,
+                                int                           max_frames,
+                                int                           d_model,
+                                int                           subsampling,
+                                int                           capacity_out) noexcept API_AVAILABLE(macos(15.0)) {
+    @autoreleasepool {
+        try {
+            NSArray<NSString *> * names = [functions componentsSeparatedByString:@","];
+            for (NSString * name in names.reverseObjectEnumerator) {
+                auto programs = weak.lock();
+                if (!programs) {
+                    return;
+                }
+                @try {
+                    MLModelConfiguration * options = [config copy];
+                    options.functionName           = name;
+                    NSError *     error            = nil;
+                    MLModel *     extra = [MLModel modelWithContentsOfURL:url configuration:options error:&error];
+                    CoreMLProgram program;
+                    if (!extra || !make_program(extra, n_mels, 0, d_model, subsampling, capacity_out, program) ||
+                        program.capacity >= max_frames) {
+                        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: skipping function %s", name.UTF8String);
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(programs->mutex);
+                    programs->entries.push_back(program);
+                } @catch (NSException * exception) {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: %s", exception.reason.UTF8String);
+                }
+            }
+        } catch (...) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: short functions unavailable");
+        }
+    }
+}
+
 CoreMLEncoder * coreml_encoder_load(const char * path,
                                     const char * variant,
                                     int          n_mels,
@@ -86,7 +144,8 @@ CoreMLEncoder * coreml_encoder_load(const char * path,
                                     int          d_model,
                                     int          subsampling,
                                     bool         variable_length,
-                                    int          capacity_out) {
+                                    int          capacity_out,
+                                    bool         defer_short_programs) {
     @autoreleasepool {
         @try {
             if (@available(macOS 13.0, *)) {
@@ -132,34 +191,23 @@ CoreMLEncoder * coreml_encoder_load(const char * path,
                         return nullptr;
                     }
                 }
-                // A variable-length companion may add smaller fixed-shape functions
-                // (a macOS 15 multifunction model, listed in transcribe.functions);
-                // a short input runs on the smallest one that holds it.
+                encoder->programs->entries.push_back(main_program);
                 NSString * functions = desc.metadata[MLModelCreatorDefinedKey][@"transcribe.functions"];
                 if (variable_length && functions.length > 0) {
                     if (@available(macOS 15.0, *)) {
-                        for (NSString * name in [functions componentsSeparatedByString:@","]) {
-                            MLModelConfiguration * function_config = [config copy];
-                            function_config.functionName           = name;
-                            MLModel *     function_model           = [MLModel modelWithContentsOfURL:url
-                                                                                       configuration:function_config
-                                                                                               error:&error];
-                            CoreMLProgram program;
-                            if (!function_model ||
-                                !make_program(function_model, n_mels, 0, d_model, subsampling, capacity_out, program) ||
-                                program.capacity >= main_program.capacity) {
-                                log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: skipping function %s",
-                                        name.UTF8String);
-                                continue;
-                            }
-                            encoder->programs.push_back(program);
+                        const int                     max_frames = main_program.capacity;
+                        std::weak_ptr<CoreMLPrograms> weak       = encoder->programs;
+                        auto                          load_short = ^{
+                            load_short_programs(weak, url, config, functions, n_mels, max_frames, d_model, subsampling,
+                                                capacity_out);
+                        };
+                        if (defer_short_programs) {
+                            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), load_short);
+                        } else {
+                            load_short();
                         }
-                        std::sort(
-                            encoder->programs.begin(), encoder->programs.end(),
-                            [](const CoreMLProgram & a, const CoreMLProgram & b) { return a.capacity < b.capacity; });
                     }
                 }
-                encoder->programs.push_back(main_program);
                 encoder->n_mels       = n_mels;
                 encoder->capacity     = main_program.capacity;
                 encoder->d_model      = d_model;
@@ -205,9 +253,7 @@ bool coreml_encoder_run(CoreMLEncoder *      encoder,
         log_error("input length mismatch", nil);
         return false;
     }
-    const CoreMLProgram & program =
-        *std::find_if(encoder->programs.begin(), encoder->programs.end(),
-                      [&](const CoreMLProgram & p) { return n_frames <= p.capacity && frames_out <= p.capacity_out; });
+    const auto program = encoder->programs->select(n_frames, frames_out);
     @autoreleasepool {
         @try {
             float *         input    = static_cast<float *>(program.input.dataPointer);

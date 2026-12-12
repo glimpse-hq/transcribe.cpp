@@ -18,7 +18,8 @@ CoreMLEncoder * coreml_encoder_load(const char * path,
                                     int          d_model,
                                     int          subsampling,
                                     bool         variable_length,
-                                    int          capacity_out = 0);
+                                    int          capacity_out         = 0,
+                                    bool         defer_short_programs = false);
 void            coreml_encoder_free(CoreMLEncoder * encoder) noexcept;
 int             coreml_encoder_capacity(const CoreMLEncoder * encoder) noexcept;
 int             coreml_encoder_capacity_out(const CoreMLEncoder * encoder) noexcept;

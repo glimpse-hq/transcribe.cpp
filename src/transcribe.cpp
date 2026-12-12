@@ -20,6 +20,9 @@
 #include "arch/silero_vad/silero_vad.h"
 #include "arch/whisper/bin_load.h"
 #include "ggml-backend.h"
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL)
+#    include "ggml-cpu.h"
+#endif
 #include "ggml.h"  // ggml_log_set: route ggml diagnostics into our sink
 #include "transcribe-abi.h"
 #include "transcribe-api-guard.h"
@@ -737,6 +740,16 @@ static bool backend_reg_filter(const char * name) noexcept {
     return allowed;
 }
 
+ggml_backend_t transcribe::open_cpu_backend() {
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL)
+    // CPU is always allowed. Freeze the mask without compiling Metal shaders during device enumeration.
+    backend_reg_filter("cpu");
+    return ggml_backend_cpu_init();
+#else
+    return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+#endif
+}
+
 static const bool s_backend_reg_filter_installed = [] {
     ggml_backend_set_reg_filter(&backend_reg_filter);
     return true;
@@ -940,6 +953,11 @@ static ggml_backend_dev_t device_from_handle(transcribe_device_t device) {
         return nullptr;
     }
     ggml_backend_dev_t candidate = reinterpret_cast<ggml_backend_dev_t>(device);
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL)
+    if (candidate == ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0)) {
+        return candidate;
+    }
+#endif
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         if (ggml_backend_dev_get(i) == candidate) {
             return candidate;

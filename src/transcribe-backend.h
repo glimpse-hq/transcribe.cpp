@@ -40,6 +40,8 @@ enum class BackendKind {
     OtherGpu,  // GPU/IGPU device we don't have a special case for
 };
 
+ggml_backend_t open_cpu_backend();
+
 // Human-readable kind label for logs. Never nullptr.
 const char * kind_name(BackendKind kind);
 
