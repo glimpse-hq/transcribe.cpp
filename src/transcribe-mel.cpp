@@ -236,49 +236,70 @@ void mixed_radix_fft_f32(float * in, int N, const float * cos_lut, const float *
     }
 }
 
-void fft_radix2(double * data, int n) {
-    // Bit-reversal permutation.
-    int j = 0;
-    for (int i = 1; i < n; ++i) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) {
-            j ^= bit;
+#ifndef __APPLE__
+struct radix2_plan {
+    std::vector<int>    reversed;
+    std::vector<double> twiddles;
+
+    explicit radix2_plan(int n) : reversed(n), twiddles(2 * n) {
+        for (int i = 1; i < n; ++i) {
+            reversed[i] = (reversed[i / 2] >> 1) | ((i & 1) * (n / 2));
         }
-        j ^= bit;
-        if (i < j) {
-            std::swap(data[2 * i], data[2 * j]);
-            std::swap(data[2 * i + 1], data[2 * j + 1]);
-        }
-    }
-    // Cooley-Tukey butterflies. Twiddle factors are computed
-    // incrementally per butterfly group; this drifts by a few ULPs
-    // for very large n but is bit-stable for n=512.
-    for (int len = 2; len <= n; len <<= 1) {
-        const double ang     = -2.0 * M_PI / static_cast<double>(len);
-        const double wlen_re = std::cos(ang);
-        const double wlen_im = std::sin(ang);
-        for (int i = 0; i < n; i += len) {
-            double w_re = 1.0;
-            double w_im = 0.0;
-            for (int k = 0; k < len / 2; ++k) {
-                const int    a      = 2 * (i + k);
-                const int    b      = 2 * (i + k + len / 2);
-                const double u_re   = data[a];
-                const double u_im   = data[a + 1];
-                const double v_re   = data[b] * w_re - data[b + 1] * w_im;
-                const double v_im   = data[b] * w_im + data[b + 1] * w_re;
-                data[a]             = u_re + v_re;
-                data[a + 1]         = u_im + v_im;
-                data[b]             = u_re - v_re;
-                data[b + 1]         = u_im - v_im;
-                const double tmp_re = w_re * wlen_re - w_im * wlen_im;
-                const double tmp_im = w_re * wlen_im + w_im * wlen_re;
-                w_re                = tmp_re;
-                w_im                = tmp_im;
+        // Keep the original recurrence so every stage rounds exactly as before.
+        for (int len = 2; len <= n; len <<= 1) {
+            const double ang     = -2.0 * M_PI / static_cast<double>(len);
+            const double wlen_re = std::cos(ang);
+            const double wlen_im = std::sin(ang);
+
+            double re = 1.0, im = 0.0;
+            for (int k = 0; k < len; k += 2) {
+                twiddles[len + k]     = re;
+                twiddles[len + k + 1] = im;
+                const double next_re  = re * wlen_re - im * wlen_im;
+                im                    = re * wlen_im + im * wlen_re;
+                re                    = next_re;
             }
         }
     }
-}
+
+    void transform(double * data, const double * samples, const double * window) const {
+        const int n = static_cast<int>(reversed.size());
+        if (n == 1) {
+            data[0] = samples[0] * window[0];
+            data[1] = 0.0;
+            return;
+        }
+        for (int k = 0; k < n / 2; ++k) {
+            const int    j    = k + n / 2;
+            const double a    = samples[k] * window[k];
+            const double b    = samples[j] * window[j];
+            double *     pair = data + 2 * reversed[k];
+            pair[0]           = a + b;
+            pair[1]           = 0.0;
+            pair[2]           = a - b;
+            pair[3]           = 0.0;
+        }
+        for (int len = 4; len <= n; len <<= 1) {
+            for (int i = 0; i < n; i += len) {
+                for (int k = 0; k < len / 2; ++k) {
+                    const double w_re = twiddles[len + 2 * k];
+                    const double w_im = twiddles[len + 2 * k + 1];
+                    const int    a    = 2 * (i + k);
+                    const int    b    = 2 * (i + k + len / 2);
+                    const double u_re = data[a];
+                    const double u_im = data[a + 1];
+                    const double v_re = data[b] * w_re - data[b + 1] * w_im;
+                    const double v_im = data[b] * w_im + data[b + 1] * w_re;
+                    data[a]           = u_re + v_re;
+                    data[a + 1]       = u_im + v_im;
+                    data[b]           = u_re - v_re;
+                    data[b + 1]       = u_im - v_im;
+                }
+            }
+        }
+    }
+};
+#endif
 
 }  // namespace
 
@@ -335,7 +356,7 @@ MelFrontend::MelFrontend(const MelConfig & cfg) : cfg_(cfg) {
     }
 
     // Sin/cos LUT for the mixed-radix FFT. Only the non-pow2 path
-    // consumes it; pow2 sizes go through fft_radix2 (Linux) or vDSP
+    // consumes it; pow2 sizes go through radix2_plan (non-Apple) or vDSP
     // (Apple), both of which carry their own twiddle factors.
     const bool n_fft_is_pow2 = ((cfg.n_fft > 0) && ((cfg.n_fft & (cfg.n_fft - 1)) == 0));
     if (!n_fft_is_pow2) {
@@ -516,7 +537,7 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     //     no-BLAS CPUs.
     //   pow2 (Parakeet, Cohere): FFT worker writes shared power[], then a
     //     post-pass does matmul + log via cblas_sgemm (much faster than a
-    //     per-frame scalar matmul). vDSP / fft_radix2 are fp64-native, so
+    //     per-frame scalar matmul). vDSP / radix2_plan are fp64-native, so
     //     the fp64 power[] avoids cast traffic.
     //
     // log mode (whisper_mode): per_utterance writes log10(max(x, 1e-10));
@@ -663,16 +684,12 @@ transcribe_status MelFrontend::compute(const float *        pcm,
         };
         run_threaded(worker);
 #else
-        // Hand-rolled radix-2 Cooley-Tukey FFT fallback for non-Apple.
-        auto worker = [&](int tid) {
+        const radix2_plan plan(n_fft);
+        auto              worker = [&](int tid) {
             std::vector<double> frame(2 * static_cast<size_t>(n_fft));
             for (int t = n_frames * tid / stft_threads, end = n_frames * (tid + 1) / stft_threads; t < end; ++t) {
                 const size_t start = static_cast<size_t>(t) * static_cast<size_t>(hop);
-                for (int k = 0; k < n_fft; ++k) {
-                    frame[2 * static_cast<size_t>(k)]     = padded[start + static_cast<size_t>(k)] * window_[k];
-                    frame[2 * static_cast<size_t>(k) + 1] = 0.0;
-                }
-                fft_radix2(frame.data(), n_fft);
+                plan.transform(frame.data(), padded.data() + start, window_.data());
                 float * pwr_row = power.data() + static_cast<size_t>(t) * n_freq;
                 for (int k = 0; k < n_freq; ++k) {
                     const double re = frame[2 * static_cast<size_t>(k)];
