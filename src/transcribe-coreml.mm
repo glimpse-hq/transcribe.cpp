@@ -1,5 +1,6 @@
 #include "transcribe-coreml.h"
 
+#include "transcribe-coreml-programs.h"
 #include "transcribe-log.h"
 
 #import <CoreML/CoreML.h>
@@ -8,7 +9,6 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace transcribe {
@@ -22,30 +22,16 @@ struct CoreMLProgram {
     int            capacity_out = 0;
 };
 
-struct CoreMLPrograms {
-    std::mutex                 mutex;
-    std::vector<CoreMLProgram> entries;
-
-    CoreMLProgram select(int frames, int frames_out) {
-        std::lock_guard<std::mutex> lock(mutex);
-        const CoreMLProgram *       best = &entries.front();
-        for (const auto & p : entries) {
-            if (p.capacity < best->capacity && frames <= p.capacity && frames_out <= p.capacity_out) {
-                best = &p;
-            }
-        }
-        return *best;
-    }
-};
+using Programs = CoreMLPrograms<CoreMLProgram>;
 
 struct CoreMLEncoder {
-    std::shared_ptr<CoreMLPrograms> programs     = std::make_shared<CoreMLPrograms>();
-    MLMultiArray *                  length       = nil;
-    int                             n_mels       = 0;
-    int                             capacity     = 0;
-    int                             d_model      = 0;
-    int                             subsampling  = 0;
-    int                             capacity_out = 0;
+    std::shared_ptr<Programs> programs;
+    MLMultiArray *            length       = nil;
+    int                       n_mels       = 0;
+    int                       capacity     = 0;
+    int                       d_model      = 0;
+    int                       subsampling  = 0;
+    int                       capacity_out = 0;
 };
 
 static void log_error(const char * operation, NSError * error) {
@@ -96,39 +82,39 @@ static bool make_program(MLModel *       model,
     return true;
 }
 
-// Keep the model alive during each compile: Core ML can block its release until that compile returns.
-static void load_short_programs(std::weak_ptr<CoreMLPrograms> weak,
-                                NSURL *                       url,
-                                MLModelConfiguration *        config,
-                                NSString *                    functions,
-                                int                           n_mels,
-                                int                           max_frames,
-                                int                           d_model,
-                                int                           subsampling,
-                                int                           capacity_out) noexcept API_AVAILABLE(macos(15.0)) {
+static void load_short_programs(std::weak_ptr<Programs> weak,
+                                NSURL *                 url,
+                                MLModelConfiguration *  config,
+                                NSString *              functions,
+                                int                     n_mels,
+                                int                     max_frames,
+                                int                     d_model,
+                                int                     subsampling,
+                                int                     capacity_out) noexcept API_AVAILABLE(macos(15.0)) {
     @autoreleasepool {
         try {
             NSArray<NSString *> * names = [functions componentsSeparatedByString:@","];
             for (NSString * name in names.reverseObjectEnumerator) {
-                auto programs = weak.lock();
-                if (!programs) {
-                    return;
-                }
-                @try {
-                    MLModelConfiguration * options = [config copy];
-                    options.functionName           = name;
-                    NSError *     error            = nil;
-                    MLModel *     extra = [MLModel modelWithContentsOfURL:url configuration:options error:&error];
-                    CoreMLProgram program;
-                    if (!extra || !make_program(extra, n_mels, 0, d_model, subsampling, capacity_out, program) ||
-                        program.capacity >= max_frames) {
-                        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: skipping function %s", name.UTF8String);
-                        continue;
+                const bool active = Programs::load_one(weak, [&](CoreMLProgram & program) {
+                    @try {
+                        MLModelConfiguration * options = [config copy];
+                        options.functionName           = name;
+                        NSError * error                = nil;
+                        MLModel * extra = [MLModel modelWithContentsOfURL:url configuration:options error:&error];
+                        if (!extra || !make_program(extra, n_mels, 0, d_model, subsampling, capacity_out, program) ||
+                            program.capacity >= max_frames) {
+                            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: skipping function %s",
+                                    name.UTF8String);
+                            return false;
+                        }
+                        return true;
+                    } @catch (NSException * exception) {
+                        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: %s", exception.reason.UTF8String);
+                        return false;
                     }
-                    std::lock_guard<std::mutex> lock(programs->mutex);
-                    programs->entries.push_back(program);
-                } @catch (NSException * exception) {
-                    log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "Core ML encoder: %s", exception.reason.UTF8String);
+                });
+                if (!active) {
+                    return;
                 }
             }
         } catch (...) {
@@ -191,13 +177,13 @@ CoreMLEncoder * coreml_encoder_load(const char * path,
                         return nullptr;
                     }
                 }
-                encoder->programs->entries.push_back(main_program);
+                encoder->programs    = std::make_shared<Programs>(main_program);
                 NSString * functions = desc.metadata[MLModelCreatorDefinedKey][@"transcribe.functions"];
                 if (variable_length && functions.length > 0) {
                     if (@available(macOS 15.0, *)) {
-                        const int                     max_frames = main_program.capacity;
-                        std::weak_ptr<CoreMLPrograms> weak       = encoder->programs;
-                        auto                          load_short = ^{
+                        const int               max_frames = main_program.capacity;
+                        std::weak_ptr<Programs> weak       = encoder->programs;
+                        auto                    load_short = ^{
                             load_short_programs(weak, url, config, functions, n_mels, max_frames, d_model, subsampling,
                                                 capacity_out);
                         };
