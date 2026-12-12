@@ -744,7 +744,7 @@ transcribe_status init_context(transcribe_model *                model,
             return TRANSCRIBE_ERR_UNSUPPORTED_VARIANT;
         }
         pc->coreml_encoder = coreml_encoder_load(path, model->variant.c_str(), hp.fe_num_mels, 0, hp.enc_d_model,
-                                                 hp.enc_subsampling_factor, true);
+                                                 hp.enc_subsampling_factor, true, 0, /*defer_short_programs=*/true);
         if (pc->coreml_encoder == nullptr) {
             return TRANSCRIBE_ERR_INVALID_ARG;
         }

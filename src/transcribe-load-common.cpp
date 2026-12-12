@@ -216,7 +216,7 @@ void append_accel_backends(std::vector<ggml_backend_t> & out, const char * error
 // Initialize the CPU backend. Always runs — it is the universal
 // fallback and the strict-CPU primary.
 ggml_backend_t init_cpu_backend(const char * error_tag) {
-    ggml_backend_t cpu_be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t cpu_be = open_cpu_backend();
     if (cpu_be == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: failed to initialize CPU backend", error_tag);
     }

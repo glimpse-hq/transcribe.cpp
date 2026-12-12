@@ -54,6 +54,14 @@ target_link_libraries(transcribe_api_smoke PRIVATE transcribe)
 
 add_test(NAME transcribe_api_smoke COMMAND transcribe_api_smoke)
 
+find_package(Threads REQUIRED)
+add_executable(transcribe_coreml_programs_unit coreml_programs_unit.cpp)
+target_include_directories(transcribe_coreml_programs_unit PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(transcribe_coreml_programs_unit PRIVATE Threads::Threads)
+transcribe_apply_warnings(transcribe_coreml_programs_unit)
+add_test(NAME transcribe_coreml_programs_unit COMMAND transcribe_coreml_programs_unit)
+set_tests_properties(transcribe_coreml_programs_unit PROPERTIES TIMEOUT 15)
+
 if(TRANSCRIBE_COREML AND TRANSCRIBE_BUILD_EXAMPLES)
     foreach(family parakeet whisper)
         string(TOUPPER ${family} family_upper)
