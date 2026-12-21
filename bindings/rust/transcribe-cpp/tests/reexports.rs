@@ -48,7 +48,6 @@ reexported!(
     ParakeetRunOptions,
     ParakeetStreamOptions,
     Pnc,
-    Qwen3AsrRunOptions,
     Role,
     Roles,
     RunExtension,

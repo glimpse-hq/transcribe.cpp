@@ -133,19 +133,3 @@ the 0.6B Q8_0 file goes from 850 MB to 640 MB and peak memory drops by about
 over its capacity instead of falling back. On 70 LibriSpeech, synthetic and
 de/es/fr/ja clips up to 15 s, transcripts matched the full GGUF with the same
 companion exactly.
-
-## Vocabulary context
-
-The RUN-slot `transcribe_qwen3_asr_run_ext` accepts UTF-8 vocabulary/background
-context in its `context` field. Initialize it with
-`transcribe_qwen3_asr_run_ext_init` and attach `&ext.ext` to `run_params.family`.
-The Rust equivalent is `RunExtension::Qwen3Asr(Qwen3AsrRunOptions { context })`.
-Context is inserted into the system turn, matching the [upstream prompt builder](https://github.com/QwenLM/Qwen3-ASR/blob/main/qwen_asr/inference/qwen3_asr.py).
-It guides recognition; it is not an instruction-following cleanup prompt.
-
-Null or empty context preserves the original prompt exactly. Context applies
-only to that request, including every utterance in a native batch. The caller
-must reapply it when splitting audio into separate requests. CPU, GPU, and
-Core ML encoder paths share the same prompt builder. Context is limited to
-4096 UTF-8 bytes and 1024 tokens; larger inputs return `INVALID_ARG`. Ordinary
-tokenization treats special-token spellings as text rather than chat delimiters.

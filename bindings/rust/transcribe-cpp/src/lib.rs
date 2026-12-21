@@ -81,12 +81,12 @@ pub use transcribe_cpp_types::{
     ExtSlot, Feature, Itn, KvType, LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult,
     LangIdSessionOptions, MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions,
     Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetRunOptions, ParakeetStreamOptions,
-    Pnc, Qwen3AsrRunOptions, Role, Roles, RunExtension, RunOptions, Segment, SessionLimits,
-    SessionOptions, SortformerDiarizeOptions, SortformerPreset, SpeakerSegment, StreamExtension,
-    StreamOptions, StreamState, StreamText, StreamUpdate, Task, TimestampKind, Timings, Token,
-    Transcript, TranscriptStyle, TurnInfo, TurnOptions, TurnResult, TurnSessionOptions, VadInfo,
-    VadOptions, VadResult, VadSegment, VadSessionOptions, VoxtralRealtimeStreamOptions,
-    WhisperRunOptions, Word,
+    Pnc, Role, Roles, RunExtension, RunOptions, Segment, SessionLimits, SessionOptions,
+    SortformerDiarizeOptions, SortformerPreset, SpeakerSegment, StreamExtension, StreamOptions,
+    StreamState, StreamText, StreamUpdate, Task, TimestampKind, Timings, Token, Transcript,
+    TranscriptStyle, TurnInfo, TurnOptions, TurnResult, TurnSessionOptions, VadInfo, VadOptions,
+    VadResult, VadSegment, VadSessionOptions, VoxtralRealtimeStreamOptions, WhisperRunOptions,
+    Word,
 };
 
 pub use backend::{

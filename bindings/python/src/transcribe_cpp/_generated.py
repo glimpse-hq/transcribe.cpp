@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "78e77b710c5a78a9"
+PUBLIC_HEADER_HASH = "1581684a492ccc59"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -164,7 +164,6 @@ TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE = 1145320270
 TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM = 1396853584
 TRANSCRIBE_EXT_KIND_PARAKEET_RUN = 1314016080
 TRANSCRIBE_EXT_KIND_PARAKEET_STREAM = 1414744912
-TRANSCRIBE_EXT_KIND_QWEN3_ASR_RUN = 1314019153
 TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE = 1380206163
 TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM = 1414746710
 TRANSCRIBE_EXT_KIND_WHISPER_RUN = 1314015319
@@ -230,8 +229,6 @@ class transcribe_parakeet_buffered_stream_ext(_c.Structure):
     pass
 class transcribe_parakeet_run_ext(_c.Structure):
     pass
-class transcribe_qwen3_asr_run_ext(_c.Structure):
-    pass
 class transcribe_sortformer_diarize_ext(_c.Structure):
     pass
 class transcribe_turn_info(_c.Structure):
@@ -289,7 +286,6 @@ transcribe_nemotron3_diar_diarize_ext._fields_ = [("ext", transcribe_ext), ("pre
 transcribe_parakeet_stream_ext._fields_ = [("ext", transcribe_ext), ("att_context_right", _c.c_int32)]
 transcribe_parakeet_buffered_stream_ext._fields_ = [("ext", transcribe_ext), ("left_ms", _c.c_int32), ("chunk_ms", _c.c_int32), ("right_ms", _c.c_int32)]
 transcribe_parakeet_run_ext._fields_ = [("ext", transcribe_ext), ("boost_phrases", _c.POINTER(_c.c_char_p)), ("n_boost_phrases", _c.c_int32), ("boost_score", _c.c_float)]
-transcribe_qwen3_asr_run_ext._fields_ = [("ext", transcribe_ext), ("context", _c.c_char_p)]
 transcribe_sortformer_diarize_ext._fields_ = [("ext", transcribe_ext), ("preset", _c.c_int)]
 transcribe_turn_info._fields_ = [("struct_size", _c.c_uint64), ("sample_rate", _c.c_int32), ("max_audio_ms", _c.c_int32), ("frame_samples", _c.c_int32), ("has_speech", _c.c_bool), ("threshold", _c.c_double)]
 transcribe_turn_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int32)]
@@ -375,7 +371,6 @@ STRUCT_LAYOUT = {
     'transcribe_parakeet_stream_ext': {'size': 24, 'align': 8, 'offsets': {'ext': 0, 'att_context_right': 16}},
     'transcribe_parakeet_buffered_stream_ext': {'size': 32, 'align': 8, 'offsets': {'ext': 0, 'left_ms': 16, 'chunk_ms': 20, 'right_ms': 24}},
     'transcribe_parakeet_run_ext': {'size': 32, 'align': 8, 'offsets': {'ext': 0, 'boost_phrases': 16, 'n_boost_phrases': 24, 'boost_score': 28}},
-    'transcribe_qwen3_asr_run_ext': {'size': 24, 'align': 8, 'offsets': {'ext': 0, 'context': 16}},
     'transcribe_sortformer_diarize_ext': {'size': 24, 'align': 8, 'offsets': {'ext': 0, 'preset': 16}},
     'transcribe_turn_info': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 'sample_rate': 8, 'max_audio_ms': 12, 'frame_samples': 16, 'has_speech': 20, 'threshold': 24}},
     'transcribe_turn_session_params': {'size': 16, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8}},
@@ -588,8 +583,6 @@ def configure(lib):
     lib.transcribe_parakeet_stream_ext_init.argtypes = [_c.POINTER(transcribe_parakeet_stream_ext)]
     lib.transcribe_print_timings.restype = None
     lib.transcribe_print_timings.argtypes = [_c.c_void_p]
-    lib.transcribe_qwen3_asr_run_ext_init.restype = None
-    lib.transcribe_qwen3_asr_run_ext_init.argtypes = [_c.POINTER(transcribe_qwen3_asr_run_ext)]
     lib.transcribe_raw_text.restype = _c.c_char_p
     lib.transcribe_raw_text.argtypes = [_c.c_void_p]
     lib.transcribe_reset_timings.restype = None

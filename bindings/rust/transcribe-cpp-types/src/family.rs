@@ -12,18 +12,6 @@
 //! accepts a given kind on a slot; an unaccepted extension is rejected by
 //! `run`/`stream` with `transcribe_cpp::Error::InvalidArgument`.
 
-/// Qwen3-ASR vocabulary/background context for recognition (run slot). It
-/// goes in the system turn, ahead of any `RunOptions::prompt`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(default)
-)]
-pub struct Qwen3AsrRunOptions {
-    pub context: Option<String>,
-}
-
 /// Whisper run-extension knobs (run slot): initial prompt, temperature
 /// fallback, and decode thresholds. `None` keeps the family default.
 /// `initial_prompt` cannot be combined with `RunOptions::vocabulary` / `prompt`.
@@ -191,7 +179,6 @@ pub enum DiarizeExtension {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RunExtension {
     Parakeet(ParakeetRunOptions),
-    Qwen3Asr(Qwen3AsrRunOptions),
     Whisper(WhisperRunOptions),
 }
 

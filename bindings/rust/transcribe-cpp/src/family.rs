@@ -120,10 +120,6 @@ pub(crate) enum RunExtRaw {
         _phrases: Vec<CString>,
         _ptrs: Vec<*const c_char>,
     },
-    Qwen3Asr {
-        ext: Box<sys::transcribe_qwen3_asr_run_ext>,
-        _context: Option<CString>,
-    },
     Whisper {
         ext: Box<sys::transcribe_whisper_run_ext>,
         _prompt: Option<CString>,
@@ -136,9 +132,6 @@ impl RunExtRaw {
             // `ext` is field 0, so &ext == &the family struct.
             RunExtRaw::Parakeet { ext, .. } => {
                 (&**ext) as *const sys::transcribe_parakeet_run_ext as *const sys::transcribe_ext
-            }
-            RunExtRaw::Qwen3Asr { ext, .. } => {
-                (&**ext) as *const sys::transcribe_qwen3_asr_run_ext as *const sys::transcribe_ext
             }
             RunExtRaw::Whisper { ext, .. } => {
                 (&**ext) as *const sys::transcribe_whisper_run_ext as *const sys::transcribe_ext
@@ -171,18 +164,6 @@ impl Materialize for RunExtension {
                     ext: Box::new(ext),
                     _phrases: phrases,
                     _ptrs: ptrs,
-                })
-            }
-            RunExtension::Qwen3Asr(o) => {
-                let mut ext: sys::transcribe_qwen3_asr_run_ext = unsafe { std::mem::zeroed() };
-                unsafe { sys::transcribe_qwen3_asr_run_ext_init(&mut ext) };
-                let context = o.context.as_deref().map(CString::new).transpose()?;
-                if let Some(value) = context.as_ref() {
-                    ext.context = value.as_ptr();
-                }
-                Ok(RunExtRaw::Qwen3Asr {
-                    ext: Box::new(ext),
-                    _context: context,
                 })
             }
             RunExtension::Whisper(o) => {
