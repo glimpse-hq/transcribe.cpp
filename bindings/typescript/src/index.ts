@@ -72,7 +72,6 @@ import type {
   Token,
   Transcript,
   TranscribeOptions,
-  TranscriptStyle,
   TranscriptionResult,
   TranscriptStyle,
   TurnFeedOptions,
