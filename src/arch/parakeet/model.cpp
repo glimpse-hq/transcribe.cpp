@@ -2643,25 +2643,24 @@ transcribe_status run_batch(transcribe_session *          session,
     std::vector<std::vector<float>> mels(static_cast<size_t>(n));
     std::vector<int>                nf(static_cast<size_t>(n), 0);
     std::vector<int>                n_mels_per(static_cast<size_t>(n), 0);
-    const int64_t                   t_mel_start = ggml_time_us();
-    const bool                      all_ok =
-        pc->coreml_encoder == nullptr && transcribe::parallel_for_all(n, pc->n_threads, [&](int i) -> bool {
-            if (pcm[i] == nullptr || n_samples[i] <= 0) {
-                return false;
-            }
-            int                     this_mels = 0, this_frames = 0;
-            const transcribe_status st =
-                pm->mel->compute(pcm[i], static_cast<size_t>(n_samples[i]), mels[i], this_mels, this_frames);
-            if (st != TRANSCRIBE_OK || this_frames <= 0) {
-                return false;
-            }
-            nf[i] = pm->hparams.kestrel_length_masking ?
-                        this_frames :
-                        pm->mel->drop_nemo_padding_frame(mels[i], this_frames, static_cast<size_t>(n_samples[i]));
-            n_mels_per[i] = this_mels;
-            return true;
-        });
-    const int64_t total_mel_us = ggml_time_us() - t_mel_start;
+    const int64_t                   t_mel_start  = ggml_time_us();
+    const bool                      all_ok       = transcribe::parallel_for_all(n, pc->n_threads, [&](int i) -> bool {
+        if (pcm[i] == nullptr || n_samples[i] <= 0) {
+            return false;
+        }
+        int                     this_mels = 0, this_frames = 0;
+        const transcribe_status st =
+            pm->mel->compute(pcm[i], static_cast<size_t>(n_samples[i]), mels[i], this_mels, this_frames);
+        if (st != TRANSCRIBE_OK || this_frames <= 0) {
+            return false;
+        }
+        nf[i]         = pm->hparams.kestrel_length_masking ?
+                            this_frames :
+                            pm->mel->drop_nemo_padding_frame(mels[i], this_frames, static_cast<size_t>(n_samples[i]));
+        n_mels_per[i] = this_mels;
+        return true;
+    });
+    const int64_t                   total_mel_us = ggml_time_us() - t_mel_start;
 
     if (all_ok) {
         int T_max = 0, n_mels = 0;
