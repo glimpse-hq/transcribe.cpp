@@ -95,11 +95,11 @@ pub fn smoke_voxtral_model() -> Option<PathBuf> {
     )
 }
 
-/// Nemotron-3 Diarization canary (accepts SORTFORMER_LIVE on the diarize-stream slot).
+/// Nemotron-3 Diarization canary.
 pub fn smoke_nemotron3_diar_model() -> Option<PathBuf> {
     family_model(
         "TRANSCRIBE_SMOKE_NEMOTRON3_DIAR_MODEL",
-        "models/nemotron-3-diarization/nemotron-3-diarization-Q8_0.gguf",
+        "models/Nemotron-3-Diarization/Nemotron-3-Diarization-Q8_0.gguf",
     )
 }
 
@@ -163,6 +163,20 @@ pub fn smoke_langid_model(test: &str) -> Option<PathBuf> {
     model
 }
 
+/// A toy GGUF under tests/fixtures/, or `None` (with a skip note).
+pub fn toy_fixture(file: &str, test: &str) -> Option<PathBuf> {
+    ensure_backends();
+    let path = repo_root().join("tests/fixtures").join(file);
+    if !path.is_file() {
+        eprintln!(
+            "skip {test}: {} absent (build the C++ `fixtures` target)",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
 /// The toy ecapa_tdnn GGUF the C++ build generates under tests/fixtures/
 /// (5 labels aa..ee, alias xx=aa, random weights), or `None` (with a skip
 /// note) before the C++ test fixtures have been built.
@@ -193,6 +207,35 @@ pub fn vad_toy_model(test: &str) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// A toy TURN GGUF the C++ build generates under tests/fixtures/
+/// (`arch_smart_turn.gguf`: clip model, 3200-sample window; `arch_sava.gguf`:
+/// streaming, 640-sample frames, speech track), or `None` (with a skip note)
+/// before the C++ test fixtures have been built.
+pub fn turn_toy_model(file: &str, test: &str) -> Option<PathBuf> {
+    ensure_backends();
+    let path = repo_root().join("tests/fixtures").join(file);
+    if !path.is_file() {
+        eprintln!(
+            "skip {test}: {} absent (build the C++ `fixtures` target)",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
+/// Real TURN canaries (local-only): Smart Turn v3.2 and SAVA.
+pub fn smoke_smart_turn_model() -> Option<PathBuf> {
+    family_model(
+        "TRANSCRIBE_SMOKE_SMART_TURN_MODEL",
+        "models/smart-turn-v3.2/smart-turn-v3.2-Q8_0.gguf",
+    )
+}
+
+pub fn smoke_sava_model() -> Option<PathBuf> {
+    family_model("TRANSCRIBE_SMOKE_SAVA_MODEL", "models/sava/sava-Q8_0.gguf")
 }
 
 /// Both fixtures together; prints a skip note and returns `None` if either is

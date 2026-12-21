@@ -133,19 +133,11 @@ transcribe_status validate_run_params_common(const transcribe_session * session,
             return TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS;
         }
     }
-    if (params->language != nullptr && session->model->caps.n_languages > 0 &&
-        session->model->caps.languages != nullptr) {
-        bool found = false;
-        for (int i = 0; i < session->model->caps.n_languages; ++i) {
-            const char * entry = session->model->caps.languages[i];
-            if (entry != nullptr && std::strcmp(entry, params->language) == 0) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
-        }
+    // Source-language gate: the advertised languages plus any aliases or
+    // mode keywords ("auto") the family declared at load. Inert when the
+    // model advertises no languages.
+    if (params->language != nullptr && !session->model->accepts_language(params->language)) {
+        return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
     }
     // Translation-target gate: for a TRANSLATE request naming a target
     // language, reject up front when the model advertises a target set
@@ -781,6 +773,9 @@ static transcribe_status transcribe_session_init_impl(struct transcribe_model * 
     }
     if ((model->roles & TRANSCRIBE_ROLE_ASR) == 0) {
         return TRANSCRIBE_ERR_UNSUPPORTED_ROLE;
+    }
+    if (const auto st = transcribe::reject_metadata_only(model, "transcribe_session_init"); st != TRANSCRIBE_OK) {
+        return st;
     }
     // NULL params means "all defaults" (see transcribe_model_load_file).
     struct transcribe_session_params params_defaults;

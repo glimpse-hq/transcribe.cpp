@@ -40,9 +40,11 @@ import type {
   CommitPolicy,
   DeviceType,
   Diarize,
+  DiarizeFeedOptions,
   DiarizeInfo,
   DiarizeOptions,
   DiarizeSessionOptions,
+  DiarizeUpdate,
   ExtSlot,
   FamilyExtension,
   Feature,
@@ -72,6 +74,13 @@ import type {
   TranscribeOptions,
   TranscriptStyle,
   TranscriptionResult,
+  TranscriptStyle,
+  TurnFeedOptions,
+  TurnInfo,
+  TurnOptions,
+  TurnResult,
+  TurnSessionOptions,
+  TurnStreamResult,
   VadFeedOptions,
   VadInfo,
   VadOptions,
@@ -155,6 +164,7 @@ const ROLES: Record<Role, number> = {
   diarize: g.TRANSCRIBE_ROLE_DIARIZE,
   langid: g.TRANSCRIBE_ROLE_LANGID,
   vad: g.TRANSCRIBE_ROLE_VAD,
+  turn: g.TRANSCRIBE_ROLE_TURN,
 };
 
 // ---- helpers ---------------------------------------------------------------
@@ -391,6 +401,7 @@ function deviceFromRaw(
     kind: dev.kind ?? "",
     deviceType: DEVICE_TYPE_NAMES[dev.device_type] ?? "unknown",
     deviceId: dev.device_id ?? null,
+    deviceUuid: dev.device_uuid ?? null,
     memoryTotal: num(dev.memory_total),
     memoryFree: num(dev.memory_free),
     index,
@@ -622,7 +633,6 @@ const SLOT: Record<ExtSlot, number> = {
   run: g.TRANSCRIBE_EXT_SLOT_RUN,
   stream: g.TRANSCRIBE_EXT_SLOT_STREAM,
   diarize_run: g.TRANSCRIBE_EXT_SLOT_DIARIZE_RUN,
-  diarize_stream: g.TRANSCRIBE_EXT_SLOT_DIARIZE_STREAM,
 };
 
 interface FamilyReg {
@@ -702,6 +712,18 @@ const FAMILY: Record<string, FamilyReg> = {
         o.preset === undefined ? undefined : lookup(SORTFORMER_PRESET, o.preset, "sortformer preset"),
     }),
   },
+  nemotron3_diar_diarize: {
+    slot: "diarize_run",
+    kind: g.TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE,
+    type: "transcribe_nemotron3_diar_diarize_ext",
+    init: "nemotron3DiarDiarizeExtInit",
+    map: (o) => ({
+      preset:
+        o.preset === undefined
+          ? undefined
+          : lookup(NEMOTRON3_DIAR_PRESET, o.preset, "nemotron3_diar preset"),
+    }),
+  },
 };
 
 const SORTFORMER_PRESET: Record<string, number> = {
@@ -709,8 +731,14 @@ const SORTFORMER_PRESET: Record<string, number> = {
   very_high_latency: g.TRANSCRIBE_SORTFORMER_PRESET_VERY_HIGH_LATENCY,
   high_latency: g.TRANSCRIBE_SORTFORMER_PRESET_HIGH_LATENCY,
   low_latency: g.TRANSCRIBE_SORTFORMER_PRESET_LOW_LATENCY,
-  very_low_latency: g.TRANSCRIBE_SORTFORMER_PRESET_VERY_LOW_LATENCY,
-  ultra_low_latency: g.TRANSCRIBE_SORTFORMER_PRESET_ULTRA_LOW_LATENCY,
+};
+
+const NEMOTRON3_DIAR_PRESET: Record<string, number> = {
+  default: g.TRANSCRIBE_NEMOTRON3_DIAR_PRESET_DEFAULT,
+  very_high_latency: g.TRANSCRIBE_NEMOTRON3_DIAR_PRESET_VERY_HIGH_LATENCY,
+  low_latency: g.TRANSCRIBE_NEMOTRON3_DIAR_PRESET_LOW_LATENCY,
+  very_low_latency: g.TRANSCRIBE_NEMOTRON3_DIAR_PRESET_VERY_LOW_LATENCY,
+  ultra_low_latency: g.TRANSCRIBE_NEMOTRON3_DIAR_PRESET_ULTRA_LOW_LATENCY,
 };
 
 /**
@@ -829,7 +857,7 @@ const SESSION_CONTROL = new WeakMap<Session, SessionControl>();
 
 /**
  * One native session handle under the model's compute rules, shared by Session,
- * DiarizeSession, LangIdSession, and VadSession. Each holds it in a private
+ * DiarizeSession, LangIdSession, VadSession, and TurnSession. Each holds it in a private
  * field, so none of this is reachable from user code. `setAbort` is the role's
  * set_abort_callback.
  */
@@ -855,6 +883,17 @@ class SessionCore {
 
   get disposed(): boolean {
     return this.#disposed;
+  }
+
+  /**
+   * Mark this session as used by a compute another session's call runs (a
+   * batched feed); returns the undo. Call it under the model lock.
+   */
+  holdInFlight(kind: string): () => void {
+    this.#inFlight = kind;
+    return () => {
+      if (this.#inFlight === kind) this.#inFlight = null;
+    };
   }
 
   /** Reads touch the session; forbidden while a worker call is in flight. */
@@ -1437,12 +1476,33 @@ export class Stream {
 
 // ---- DiarizeSession --------------------------------------------------------
 
+// Call inside exclusive(): the next compute replaces the session's result.
+function readDiarizeUpdate(n: Native, h: any): DiarizeUpdate {
+  const F = n.F;
+  const res: any = {};
+  F.diarizeResultInit(res);
+  check(n, F.diarizeGetResult(h, res), "transcribe_diarize_get_result");
+  return {
+    segments: readSpeakerSegments(n, F.diarizeNSegments(h), (i, o) => F.diarizeGetSegment(h, i, o)),
+    processedMs: num(res.processed_ms),
+  };
+}
+
+// transcribe_diarize_run statuses that leave a live stream untouched.
+const DIARIZE_PRE_CLEAR_REJECTIONS = new Set<number>([
+  g.TRANSCRIBE_ERR_INVALID_ARG,
+  g.TRANSCRIBE_ERR_BAD_STRUCT_SIZE,
+  g.TRANSCRIBE_ERR_UNSUPPORTED_ROLE,
+]);
+
 /** A DIARIZE-role session: who spoke when. Same compute rules as Session. */
 export class DiarizeSession {
   #n: Native;
   #core: SessionCore;
   #model: TranscribeModel; // keep the model alive while this session lives
   #untrack: (self: DiarizeSession) => void;
+  // Bumped by stream() and a run() past validation; older streams have ended.
+  #streamGen = 0;
 
   /** @internal */
   constructor(
@@ -1475,6 +1535,7 @@ export class DiarizeSession {
 
     return this.#core.exclusive("diarize", async (call) => {
       const status = await call("run()", opts.signal, F.diarizeRun, h, samples, samples.length, p);
+      if (!DIARIZE_PRE_CLEAR_REJECTIONS.has(status)) this.#streamGen++; // the run ended a live stream
       check(n, status, "transcribe_diarize_run");
       return readSpeakerSegments(n, F.diarizeNSegments(h), (i, o) =>
         F.diarizeGetSegment(h, i, o),
@@ -1482,7 +1543,58 @@ export class DiarizeSession {
     }).finally(() => freeRunParams(n, p));
   }
 
-  /** load_ms plus the last run's mel / encode time. */
+  /**
+   * Start a stream (ending any live one); opts as for run(). The default preset
+   * is the offline one: pass preset "low_latency" for live use. Rejects with
+   * Busy under an ASR stream lease, NotImplementedByModel unless
+   * diarizeInfo.supportsStreaming.
+   */
+  async stream(opts: DiarizeOptions = {}): Promise<DiarizeStream> {
+    const n = this.#n;
+    const F = n.F;
+    const h = this.#core.handle;
+    const p: any = {};
+    F.diarizeParamsInit(p);
+    if (opts.family)
+      p.family = buildFamily(n, this.#model.handle, opts.family, "diarize_run");
+
+    return this.#core.exclusive("begin a diarize stream", async (call) => {
+      const status = await call("stream()", opts.signal, F.diarizeStreamBegin, h, p);
+      check(n, status, "transcribe_diarize_stream_begin");
+      const gen = ++this.#streamGen;
+      const live = () => {
+        if (this.#streamGen !== gen)
+          throw new InvalidArgument("this diarize stream has ended (a newer stream or run replaced it)");
+      };
+      return new DiarizeStream({
+        feed: async (pcm, o) => {
+          const samples = asFloat32(pcm); // async: a bad chunk rejects, never throws
+          return this.#core.exclusive("feed the diarize stream", async (c) => {
+            live();
+            const st = await c(
+              "feed()", o.signal, F.diarizeStreamFeed, h,
+              samples.length > 0 ? samples : null, samples.length,
+            );
+            check(n, st, "transcribe_diarize_stream_feed");
+            return readDiarizeUpdate(n, h);
+          });
+        },
+        flush: (o) =>
+          this.#core.exclusive("flush the diarize stream", async (c) => {
+            live();
+            const st = await c("flush()", o.signal, F.diarizeStreamFlush, h);
+            check(n, st, "transcribe_diarize_stream_flush");
+            return readDiarizeUpdate(n, h);
+          }),
+        reset: () =>
+          this.#core.exclusive(null, async () => {
+            if (this.#streamGen === gen && !this.#core.disposed) F.diarizeStreamReset(h);
+          }),
+      });
+    }).finally(() => freeRunParams(n, p));
+  }
+
+  /** load_ms plus the last run, stream begin, feed or flush. */
   get timings(): Timings {
     this.#core.assertNotComputing("session timings");
     const h = this.#core.handle;
@@ -1497,6 +1609,50 @@ export class DiarizeSession {
 
   [Symbol.dispose](): void {
     this.dispose();
+  }
+}
+
+/** @internal */
+interface DiarizeStreamOps {
+  feed(pcm: PcmLike, opts: DiarizeFeedOptions): Promise<DiarizeUpdate>;
+  flush(opts: DiarizeFeedOptions): Promise<DiarizeUpdate>;
+  reset(): Promise<void>;
+}
+
+/**
+ * A live diarization stream: feed pieces of any size; each call resolves to the
+ * whole {@link DiarizeUpdate}. flush() equals run() on all fed audio. reset()
+ * or `await using` ends it (dropping it does not); after any end feed / flush
+ * reject with InvalidArgument.
+ */
+export class DiarizeStream {
+  #ops: DiarizeStreamOps;
+
+  /** @internal */
+  constructor(ops: DiarizeStreamOps) {
+    this.#ops = ops;
+  }
+
+  /**
+   * Append audio (may be empty; borrowed, not copied). Invalid input leaves the
+   * stream intact; an abort or processing error ends it.
+   */
+  feed(pcm: PcmLike, opts: DiarizeFeedOptions = {}): Promise<DiarizeUpdate> {
+    return this.#ops.feed(pcm, opts);
+  }
+
+  /** Process the rest, close open turns and end the stream. */
+  flush(opts: DiarizeFeedOptions = {}): Promise<DiarizeUpdate> {
+    return this.#ops.flush(opts);
+  }
+
+  /** End the stream and drop its pending audio. Idempotent. */
+  reset(): Promise<void> {
+    return this.#ops.reset();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.reset();
   }
 }
 
@@ -1737,13 +1893,213 @@ export class VadSession {
   }
 }
 
+// ---- TurnSession -----------------------------------------------------------
+
+function readProbs(n: Native, count: number, get: () => any, what: string): number[] {
+  if (count <= 0) return [];
+  const ptr = get();
+  if (!ptr) throw new TranscribeError(`turn result has ${what} but no buffer`);
+  return Array.from(n.koffi.decode(ptr, "float", count) as ArrayLike<number>);
+}
+
+// Call inside exclusive(): the next compute replaces the session's result.
+function readTurnResult(n: Native, h: any): TurnResult {
+  const F = n.F;
+  const res: any = {};
+  F.turnResultInit(res);
+  check(n, F.turnGetResult(h, res), "transcribe_turn_get_result");
+  return {
+    p: res.p,
+    ended: res.ended,
+    probs: readProbs(n, res.n_probs, () => F.turnProbs(h), "probabilities"),
+    firstFrame: num(res.first_frame),
+    speechProbs: readProbs(n, res.n_speech_probs, () => F.turnSpeechProbs(h), "speech probabilities"),
+    speechFirstFrame: num(res.speech_first_frame),
+  };
+}
+
+function readTurnStreamResult(n: Native, h: any): TurnStreamResult {
+  const { probs, firstFrame, speechProbs, speechFirstFrame } = readTurnResult(n, h);
+  return { probs, firstFrame, speechProbs, speechFirstFrame };
+}
+
+/** One entry of {@link TurnSession.streamFeedBatch}: this session gets this chunk. */
+export interface TurnBatchItem {
+  session: TurnSession;
+  pcm: PcmLike;
+}
+
+/**
+ * A TURN-role session: has the speaker finished their turn? Same compute rules
+ * as VadSession: a turn stream is session state and does not take the stream
+ * lease.
+ */
+export class TurnSession {
+  #n: Native;
+  #core: SessionCore;
+  #model: TranscribeModel; // keep the model alive while this session lives
+  #untrack: (self: TurnSession) => void;
+
+  /** @internal */
+  constructor(
+    n: Native,
+    model: TranscribeModel,
+    handle: any,
+    lock: Mutex,
+    untrack: (self: TurnSession) => void,
+  ) {
+    this.#n = n;
+    this.#model = model;
+    this.#core = new SessionCore(n, handle, lock, n.F.turnSetAbortCallback);
+    this.#untrack = untrack;
+  }
+
+  /**
+   * Score one clip (the audio since the speaker started): has the turn ended at
+   * its end? Starts fresh (drops any stream in progress); audio longer than
+   * maxAudioMs is scored on its end. The input PCM is borrowed, not copied
+   * (see Session.run).
+   */
+  async run(pcm: PcmLike, opts: TurnOptions = {}): Promise<TurnResult> {
+    const n = this.#n;
+    const F = n.F;
+    const h = this.#core.handle;
+    const samples = toFloat32(pcm);
+    const p: any = {};
+    F.turnParamsInit(p);
+    if (opts.threshold !== undefined) p.threshold = opts.threshold;
+
+    return this.#core.exclusive("run turn detection", async (call) => {
+      const status = await call("run()", opts.signal, F.turnRun, h, samples, samples.length, p);
+      check(n, status, "transcribe_turn_run");
+      return readTurnResult(n, h);
+    });
+  }
+
+  /**
+   * Append audio to the stream; returns the turn probabilities of the frames
+   * it completes and the speech probabilities of the frames the model judged
+   * (a partial frame waits for the next feed). The chunk is borrowed, not
+   * copied (see Stream.feed). NotImplementedByModel if turnInfo.frameSamples
+   * is 0. An abort or processing error resets the stream; invalid input leaves
+   * it unchanged.
+   */
+  async streamFeed(pcm: PcmLike, opts: TurnFeedOptions = {}): Promise<TurnStreamResult> {
+    const n = this.#n;
+    const h = this.#core.handle;
+    const samples = asFloat32(pcm);
+    return this.#core.exclusive("feed the turn stream", async (call) => {
+      const status = await call(
+        "streamFeed()", opts.signal, n.F.turnStreamFeed, h,
+        samples.length > 0 ? samples : null, samples.length,
+      );
+      check(n, status, "transcribe_turn_stream_feed");
+      return readTurnStreamResult(n, h);
+    });
+  }
+
+  /**
+   * Feed several streams of one model in one compute (much faster than one
+   * feed per session): each session ends up as if fed its chunk alone; results
+   * are in order. InvalidArgument for an empty list, a repeated session or
+   * sessions of different models; TranscribeError for a disposed session (also
+   * one disposed while the batch waits for the lock). Uses the first session's
+   * thread count; `signal` cancels the batch, and an abort or processing error
+   * resets every listed stream. The chunks are borrowed, not copied.
+   */
+  static async streamFeedBatch(
+    items: readonly TurnBatchItem[],
+    opts: TurnFeedOptions = {},
+  ): Promise<TurnStreamResult[]> {
+    if (!Array.isArray(items) || items.length === 0)
+      throw new InvalidArgument("streamFeedBatch requires at least one session");
+    const sessions: TurnSession[] = [];
+    for (const item of items) {
+      const s = item?.session;
+      if (!(s instanceof TurnSession))
+        throw new InvalidArgument("streamFeedBatch: every item needs a TurnSession");
+      if (sessions.includes(s))
+        throw new InvalidArgument("streamFeedBatch: a session is listed more than once");
+      if (sessions.length > 0 && s.#model !== sessions[0]!.#model)
+        throw new InvalidArgument("streamFeedBatch: sessions belong to different models");
+      sessions.push(s);
+    }
+    const arrays = items.map((item) => asFloat32(item.pcm));
+    const counts = Int32Array.from(arrays, (a) => a.length);
+    const first = sessions[0]!;
+    const n = first.#n;
+
+    // The model lock, taken once through the first session; the others are
+    // checked under it. A dispose meanwhile defers its free behind this lock.
+    return first.#core.exclusive("feed the turn streams", async (call) => {
+      if (sessions.some((s) => s.#core.disposed))
+        throw new TranscribeError("session has been disposed");
+      const handles = sessions.map((s) => s.#core.handle);
+      const releases = sessions.slice(1).map((s) => s.#core.holdInFlight("streamFeedBatch()"));
+      try {
+        const status = await call(
+          "streamFeedBatch()", opts.signal, n.F.turnStreamFeedBatch,
+          handles, arrays.map((a) => (a.length > 0 ? a : null)), counts, sessions.length,
+        );
+        check(n, status, "transcribe_turn_stream_feed_batch");
+        return handles.map((h) => readTurnStreamResult(n, h));
+      } finally {
+        for (const release of releases) release();
+      }
+    });
+  }
+
+  /**
+   * End the stream: score the buffered partial frame (zero padded) and the
+   * speech of every frame not yet judged, then reset (the next feed's
+   * firstFrame is 0). A processing error also resets it.
+   */
+  async streamFlush(opts: TurnFeedOptions = {}): Promise<TurnStreamResult> {
+    const n = this.#n;
+    const h = this.#core.handle;
+    return this.#core.exclusive("flush the turn stream", async (call) => {
+      const status = await call("streamFlush()", opts.signal, n.F.turnStreamFlush, h);
+      check(n, status, "transcribe_turn_stream_flush");
+      return readTurnStreamResult(n, h);
+    });
+  }
+
+  /**
+   * Drop the stream without scoring (the next feed starts at frame 0); queued
+   * behind any in-flight call.
+   */
+  async streamReset(): Promise<void> {
+    const h = this.#core.handle;
+    return this.#core.exclusive(null, async () => {
+      this.#n.F.turnStreamReset(h);
+    });
+  }
+
+  /** load_ms plus the last call's encode / decode time. */
+  get timings(): Timings {
+    this.#core.assertNotComputing("session timings");
+    const h = this.#core.handle;
+    return readTimings(this.#n, (o) => this.#n.F.turnGetTimings(h, o));
+  }
+
+  dispose(): void {
+    if (this.#core.disposed) return;
+    this.#untrack(this);
+    this.#core.dispose(this.#n.F.turnSessionFree);
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+}
+
 // ---- Model -----------------------------------------------------------------
 
 export class TranscribeModel {
   #n: Native;
   #h: any;
   #disposed = false;
-  #sessions = new Set<Session | DiarizeSession | LangIdSession | VadSession>();
+  #sessions = new Set<Session | DiarizeSession | LangIdSession | VadSession | TurnSession>();
   #lock = new Mutex(); // serializes compute across all sessions of this model
 
   private constructor(n: Native, handle: any) {
@@ -1780,6 +2136,7 @@ export class TranscribeModel {
       p.device = handle;
     }
     if (opts.noMmap) p.no_mmap = true;
+    if (opts.metadataOnly) p.metadata_only = true;
 
     const out: any[] = [null];
     const st = await callAsync<number>(n.F.modelLoadFile, path, p, out);
@@ -1839,7 +2196,11 @@ export class TranscribeModel {
     const info: any = {};
     n.F.diarizeInfoInit(info);
     check(n, n.F.diarizeGetInfo(this.handle, info), "reading diarize info");
-    return { sampleRate: info.sample_rate, maxSpeakers: info.max_speakers };
+    return {
+      sampleRate: info.sample_rate,
+      maxSpeakers: info.max_speakers,
+      supportsStreaming: !!info.supports_streaming,
+    };
   }
 
   /** Open a DIARIZE-role session; UnsupportedRole on a model without "diarize". */
@@ -1926,6 +2287,38 @@ export class TranscribeModel {
     if (!out[0])
       throw new TranscribeError("vad session init returned a null handle");
     const session = new VadSession(n, this, out[0], this.#lock, (s) =>
+      this.#sessions.delete(s),
+    );
+    this.#sessions.add(session);
+    return session;
+  }
+
+  /** Static facts of a "turn" model; UnsupportedRole otherwise. */
+  get turnInfo(): TurnInfo {
+    const n = this.#n;
+    const info: any = {};
+    n.F.turnInfoInit(info);
+    check(n, n.F.turnGetInfo(this.handle, info), "reading turn info");
+    return {
+      sampleRate: info.sample_rate,
+      maxAudioMs: info.max_audio_ms,
+      frameSamples: info.frame_samples,
+      hasSpeech: info.has_speech,
+      threshold: info.threshold,
+    };
+  }
+
+  /** Open a TURN-role session; UnsupportedRole on a model without "turn". */
+  createTurnSession(opts: TurnSessionOptions = {}): TurnSession {
+    const n = this.#n;
+    const p: any = {};
+    n.F.turnSessionParamsInit(p);
+    if (opts.nThreads !== undefined) p.n_threads = opts.nThreads;
+    const out: any[] = [null];
+    check(n, n.F.turnSessionInit(this.handle, p, out), "opening turn session");
+    if (!out[0])
+      throw new TranscribeError("turn session init returned a null handle");
+    const session = new TurnSession(n, this, out[0], this.#lock, (s) =>
       this.#sessions.delete(s),
     );
     this.#sessions.add(session);

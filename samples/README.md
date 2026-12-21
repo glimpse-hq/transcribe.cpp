@@ -30,6 +30,7 @@ and is recorded here so each clip can be traced back.
 | `ko-long.wav` | 25.80 s | `ko_kr` | 15152963524414515048 |
 | `ru-short.wav` | 10.98 s | `ru_ru` | 2668014690611039917 |
 | `ru-long.wav` | 33.84 s | `ru_ru` | 10388523902227354213 |
+| `ru-long-padded.wav` | 33.91 s | `ru_ru` | derived from `ru-long.wav` (10388523902227354213) + 1120 silent samples |
 | `uk-short.wav` | 10.98 s | `uk_ua` | 7177130321767122387 |
 | `uk-long.wav` | 28.92 s | `uk_ua` | 12340201221281017924 |
 | `vi-short.wav` | 10.98 s | `vi_vn` | 9897090359729012443 |
@@ -65,6 +66,33 @@ split, licensed **CC-BY-4.0**.
 | `fleurs-ru.wav` | 7.92 s | `ru_ru` | 1917 |
 | `fleurs-id.wav` | 8.58 s | `id_id` | 1909 |
 
+## Turn detection clips (Smart Turn v3.2 test set)
+
+Fixtures for the smart_turn (TURN) family's golden manifest
+(`tests/golden/smart_turn/`). Human (non-synthetic) English recordings from
+the v3.2 test set, written byte-for-byte from the 16-bit FLAC to 16-bit WAV.
+`label` is the dataset's `endpoint_bool`. Picked from shard
+`data/train-00000-of-00010.parquet` for a complete / incomplete pair shorter
+than 8 s (left padding), an incomplete one longer than 8 s (crop) and one the
+reference scores mid-range (p 0.27).
+
+Source: [pipecat-ai/smart-turn-data-v3.2-test](https://huggingface.co/datasets/pipecat-ai/smart-turn-data-v3.2-test)
+@ `dfc17924`, licensed **CC-BY-4.0**.
+
+| file | duration | dataset | label | id |
+| --- | ---: | --- | --- | --- |
+| `turn-complete-en.wav` | 3.64 s | `human_5` | complete | 04e498ae-93e5-4225-8908-68192e741a8b |
+| `turn-incomplete-en.wav` | 6.10 s | `human_5` | incomplete | 05ecd804-d938-454e-80a9-9a607b6e5ef7 |
+| `turn-incomplete-en-long.wav` | 11.97 s | `liva_1` | incomplete | 0d9b7d86-2b05-4638-81bd-cf0cc8558f5d |
+| `turn-uncertain-en.wav` | 5.51 s | `human_convcollector_1` | incomplete | 0d5b073c-5acf-4934-9c68-bba53b9462e1 |
+
+## SAVA clips
+
+| file | duration | source |
+| --- | ---: | --- |
+| `sava-speech.wav` | 22.94 s | Inworld SAVA's golden fixture, byte-for-byte (`inworld-ai/sava@v1.0.0`, `tests/fixtures/speech.wav`): a speech clip provided by Inworld (Apache-2.0) mixed into a public-domain street recording ([aporee_40228_45942](https://archive.org/details/aporee_40228_45942)). Backs `tests/golden/sava/`. |
+| `silence.wav` | 8.01 s | 128,160 zero samples (digital silence, partial last 640-sample frame), generated. |
+
 ## Everything else
 
 These predate this file and arrived inside unrelated commits, so their source
@@ -90,3 +118,10 @@ resolve, not as a statement that the files are unencumbered.
 The bare `ja.wav`, `ko.wav`, `zh.wav`, `yue.wav` and `ru.wav` clips are
 referenced by family-doc smoke tests and by gigaam's profile override; they stay
 where they are. The `-short` / `-long` pairs above are the bench fixtures.
+
+## Generated diarization fixtures
+
+| file | duration | generator | sources |
+| --- | ---: | --- | --- |
+| `nemotron3-diar-8spk-mix.wav` | 92.0 s | `scripts/gen_nemotron3_diar_oracle_audio.py` (deterministic; RTTM in `tests/golden/nemotron3_diar/`) | `jfk.wav`, `product-names.wav` (provenance unrecorded, see above) and the FLEURS clips `zh-long`, `ru-long`, `ja-long`, `ko-long`, `vi-long`, `ar-long` (CC-BY-4.0, ids in the table above), each trimmed of leading/trailing silence and laid on an authored 8-speaker timeline |
+| `nemotron3-diar-8spk-mix-trunc.wav` | 91.337 s | `scripts/gen_nemotron3_diar_oracle_audio.py` (first 1,461,392 samples of the mix above) | same as `nemotron3-diar-8spk-mix.wav`; a non-hop-aligned length (9133 mel frames) that exercises floor(n/160) framing and the partial final chunk |

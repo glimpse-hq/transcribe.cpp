@@ -32,6 +32,9 @@ MACHINE_ALIASES = {
     "apple-m4-max": "m4-max",
     "amd-ryzen-7-pro-4750u-with-radeon-graphics": "ryzen-4750u",
     "amd-ryzen-7-4750u-pro": "ryzen-4750u",
+    # A base M1 Mac mini: the proxy the TURN models were benched on while the
+    # M4 reference machine was unreachable (turn-publication-v1).
+    "apple-m1": "m1",
 }
 
 
@@ -54,6 +57,9 @@ def load_profiles(path: pathlib.Path = PROFILE_PATH) -> dict:
             if not isinstance(target, dict) or not isinstance(target.get("machine"), str):
                 raise ValueError(f"{path}: {profile_id}.speed.targets entries must be "
                                  f"objects with a machine name")
+            if not isinstance(target.get("opt_in", False), bool):
+                raise ValueError(f"{path}: {profile_id} target {target['machine']!r} "
+                                 f"opt_in must be a boolean")
             cap = target.get("max_model_gib")
             if cap is not None and (isinstance(cap, bool)
                                     or not isinstance(cap, (int, float))
@@ -194,8 +200,8 @@ def expected_accuracy(record: dict, profile: dict) -> list[dict]:
                     "backend": suite.get("backend"),
                     # Language ID's crop: which slice of a run.py sweep the
                     # published number is, and which languages its pooled
-                    # mean is over.
-                    **{key: suite[key] for key in ("crop_s", "pooled_languages")
+                    # mean is over. TURN's decision threshold.
+                    **{key: suite[key] for key in ("crop_s", "pooled_languages", "threshold")
                        if key in suite},
                 })
     return cells
@@ -211,11 +217,15 @@ def speed_samples(record: dict, profile: dict) -> list[str]:
     one hand-written override per such variant.
     """
     spec = profile["speed"]
-    samples = spec.get("samples", [])
+    samples = list(spec.get("samples", []))
     rule = spec.get("single_language_samples")
     languages = record.get("languages") or []
     if rule and len(languages) == 1 and languages[0] != "en":
-        return [part.format(lang=languages[0]) for part in rule["pattern"]]
+        samples = [part.format(lang=languages[0]) for part in rule["pattern"]]
+    # Cells that only a streaming model can run (a TURN stream frame): the
+    # others have no such call, so the cell is not theirs to fill.
+    if record.get("capabilities", {}).get("streaming", {}).get("supported"):
+        samples += [s for s in spec.get("streaming_samples", []) if s not in samples]
     return samples
 
 
@@ -223,6 +233,7 @@ def all_speed_samples(profile: dict, records: dict[str, dict]) -> list[str]:
     """Every clip the profile can ask for, across all known variants. The bench
     driver needs this union up front to build its candidate matrix."""
     samples = set(profile["speed"].get("samples", []))
+    samples.update(profile["speed"].get("streaming_samples", []))
     for record in records.values():
         samples.update(speed_samples(record, profile))
     return sorted(samples)
@@ -253,7 +264,13 @@ def target_admits(record: dict, target: dict) -> bool:
     expresses a policy for weak reference machines (a base M4 or a Ryzen
     4750U class host) once per target instead of one hand-written exception
     per large model.
+
+    A target may declare `opt_in: true`: a stand-in machine (an Apple M1 for
+    an unavailable base Apple M4) whose cells only records that list it in
+    `speed_opt_in` publish. Every other record ignores it.
     """
+    if target.get("opt_in") and target["machine"] not in (record.get("speed_opt_in") or []):
+        return False
     cap = target.get("max_model_gib")
     if cap is None:
         return True
@@ -269,6 +286,9 @@ def admission_reason(record: dict, target: dict) -> str | None:
     """
     if target_admits(record, target):
         return None
+    if target.get("opt_in") and target["machine"] not in (record.get("speed_opt_in") or []):
+        return (f"{target['machine']} is an opt-in target and the record's "
+                f"speed_opt_in does not list it")
     size = published_gib(record)
     return (f"{size:.2f} GiB publication footprint exceeds the target's "
             f"max_model_gib={float(target['max_model_gib']):g}")

@@ -201,9 +201,9 @@ EncoderBuild build_encoder_graph(ggml_context *         ctx,
                                  const WhisperHParams & hp,
                                  int                    n_mel_frames,
                                  bool                   use_flash,
+                                 const char *           backend_name,
                                  ggml_tensor *          attn_k,
-                                 ggml_tensor *          attn_v,
-                                 const char *           backend_name) {
+                                 ggml_tensor *          attn_v) {
     (void) backend_name;
 
     EncoderBuild eb{};

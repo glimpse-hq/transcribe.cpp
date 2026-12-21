@@ -5,13 +5,15 @@
 
 use transcribe_cpp::{
     Backend, Capabilities, CommitPolicy, DeviceType, Diarize, DiarizeExtension, DiarizeInfo,
-    DiarizeOptions, DiarizeSessionOptions, ExtSlot, Feature, Itn, KvType, LangIdCandidate,
-    LangIdInfo, LangIdOptions, LangIdResult, LangIdSessionOptions, MoonshineStreamingOptions,
+    DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, ExtSlot, Feature, Itn, KvType,
+    LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult, LangIdSessionOptions,
+    MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset,
     ParakeetBufferedStreamOptions, ParakeetStreamOptions, Pnc, Role, Roles, RunExtension,
     RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions, SortformerPreset,
     SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText, StreamUpdate, Task,
-    TimestampKind, Timings, Token, Transcript, TranscriptStyle, VadInfo, VadOptions, VadResult,
-    VadSegment, VadSessionOptions, VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
+    TimestampKind, Timings, Token, Transcript, TranscriptStyle, TurnInfo, TurnOptions, TurnResult,
+    TurnSessionOptions, VadInfo, VadOptions, VadResult, VadSegment, VadSessionOptions,
+    VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
 };
 
 fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
@@ -35,14 +37,20 @@ fn plain_data_types_are_serializable() {
     assert_serde::<DiarizeSessionOptions>();
     assert_serde::<DiarizeExtension>();
     assert_serde::<SortformerDiarizeOptions>();
+    assert_serde::<Nemotron3DiarPreset>();
+    assert_serde::<Nemotron3DiarDiarizeOptions>();
     assert_serde::<LangIdSessionOptions>();
     assert_serde::<LangIdOptions>();
     assert_serde::<VadSessionOptions>();
     assert_serde::<VadOptions>();
+    assert_serde::<TurnSessionOptions>();
+    assert_serde::<TurnOptions>();
     // Results.
     assert_serde::<DiarizeInfo>();
+    assert_serde::<DiarizeUpdate>();
     assert_serde::<LangIdInfo>();
     assert_serde::<VadInfo>();
+    assert_serde::<TurnInfo>();
     assert_serde::<Transcript>();
     assert_serde::<Segment>();
     assert_serde::<SpeakerSegment>();
@@ -57,6 +65,7 @@ fn plain_data_types_are_serializable() {
     assert_serde::<LangIdCandidate>();
     assert_serde::<VadResult>();
     assert_serde::<VadSegment>();
+    assert_serde::<TurnResult>();
     // Enums.
     assert_serde::<Task>();
     assert_serde::<TimestampKind>();
@@ -165,6 +174,11 @@ fn missing_fields_take_defaults() {
         }
     );
     assert_eq!((vad.neg_threshold, vad.min_speech_ms), (-1.0, 250));
+
+    // `TurnOptions::default()` is hand-written: an omitted threshold is -1.
+    let turn: TurnOptions = serde_json::from_str("{}").unwrap();
+    assert_eq!(turn, TurnOptions::default());
+    assert_eq!(turn.threshold, -1.0);
 }
 
 mod errors {

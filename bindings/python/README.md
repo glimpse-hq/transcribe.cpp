@@ -91,6 +91,21 @@ with model.diarize_session() as diarizer:
         print(turn.speaker_id, turn.t0_ms, turn.t1_ms)
 ```
 
+When `model.diarize_info.supports_streaming`, `stream()` returns a stream
+object (unlike VAD / turn, whose stream calls live on the session). Each
+`feed()` returns every turn so far and `processed_ms`; a turn ending there is
+still open. `flush()` equals `run()` on the same audio (`docs/diarize.md`).
+End it with `with`, `flush()` or `reset()`; dropping it does not.
+
+```python
+low = transcribe_cpp.SortformerDiarizeOptions(preset="low_latency")  # ~1 s behind
+with model.diarize_session() as diarizer, diarizer.stream(family=low) as stream:
+    for piece in microphone():                  # 16 kHz mono float32
+        update = stream.feed(piece)
+        live = [t for t in update.segments if t.t1_ms == update.processed_ms]
+    turns = stream.flush().segments
+```
+
 ### Language ID
 
 Models whose `model.roles` include `Role.LANGID` (VoxLingua107 ECAPA-TDNN)
@@ -139,13 +154,37 @@ with model.vad_session() as vad:
     probs.extend(vad.stream_flush().probs)
 ```
 
+### End-of-turn detection
+
+Models whose `model.roles` include `Role.TURN` (Smart Turn v3.2, SAVA) score
+whether the speaker has finished talking through a turn session. `run()`
+scores one clip and returns a `TurnResult` with `p` and `ended`
+(`p >= threshold`; `threshold=` overrides `model.turn_info.threshold`). On a
+streaming model (`model.turn_info.frame_samples > 0`, e.g. SAVA)
+`stream_feed()` returns a turn probability per completed frame (`probs`, from
+`first_frame`) and a speech probability per judged frame (`speech_probs`, from
+`speech_first_frame`; these may trail); `stream_flush()` and `stream_reset()`
+work as for VAD. A clip-only model raises `NotImplementedByModel`.
+`TurnSession.stream_feed_batch([(session, pcm), ...])` feeds many sessions of
+one model in one compute call, each ending as after its own `stream_feed()`.
+Like the VAD stream, a turn stream does not take the ASR stream lease.
+
+```python
+with model.turn_session() as turn:
+    if turn.run(turn_pcm).ended:  # the audio since the user started talking
+        answer()
+
+results = transcribe_cpp.TurnSession.stream_feed_batch(list(zip(sessions, chunks)))
+```
+
 ## Backends
 
 `Model(backend=...)` applies a backend policy (`"auto"` uses the best
 available). `transcribe_cpp.backends()` returns process-local device objects;
 pass one as `Model(device=device)` for exact selection with no fallback. Persist
-a device's `device_id`, not its runtime handle or index. `backend_available(kind)`
-checks whether a backend policy can currently be satisfied.
+a device's `device_uuid` when it has one (Vulkan, CUDA), else its `device_id`, not its
+runtime handle or index. `backend_available(kind)` checks whether a backend
+policy can currently be satisfied.
 
 ```python
 device = next(d for d in transcribe_cpp.backends() if d.device_type == "cpu")

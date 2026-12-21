@@ -404,6 +404,47 @@ add_test(NAME transcribe_conv_pw_promote_unit
     COMMAND transcribe_conv_pw_promote_unit)
 
 # -----------------------------------------------------------------------------
+# conv_module() with 2-D pointwise kernels
+# -----------------------------------------------------------------------------
+#
+# A 2-D [in, out] pointwise kernel (F32 or quantized) must take the direct
+# mul_mat path under an im2col policy and match the [1, in, out] layout.
+
+add_executable(transcribe_conformer_pw_layout_unit
+    conformer_pw_layout_unit.cpp)
+
+target_link_libraries(transcribe_conformer_pw_layout_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_conformer_pw_layout_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_conformer_pw_layout_unit)
+
+add_test(NAME transcribe_conformer_pw_layout_unit
+    COMMAND transcribe_conformer_pw_layout_unit)
+
+# -----------------------------------------------------------------------------
+# transcribe-quantize policy: F32-only lookup tables stay F32 in every preset
+# -----------------------------------------------------------------------------
+#
+# Compiles the quantizer's policy table directly, so it runs whether or not
+# TRANSCRIBE_BUILD_TOOLS builds the quantizer itself.
+
+add_executable(transcribe_quantize_policy_unit
+    quantize_policy_unit.cpp
+    ${CMAKE_SOURCE_DIR}/tools/transcribe-quantize/policy.cpp)
+
+target_link_libraries(transcribe_quantize_policy_unit PRIVATE ggml)
+
+target_include_directories(transcribe_quantize_policy_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/tools/transcribe-quantize)
+
+transcribe_apply_warnings(transcribe_quantize_policy_unit)
+
+add_test(NAME transcribe_quantize_policy_unit
+    COMMAND transcribe_quantize_policy_unit)
+
+# -----------------------------------------------------------------------------
 # causal_lm::pack_gate_up: alias / copy / mismatch, no model needed
 # -----------------------------------------------------------------------------
 
@@ -439,10 +480,11 @@ add_test(NAME transcribe_run_dispatch_unit
 
 # -----------------------------------------------------------------------------
 # Dispatcher units against fake arches: roles, host thread pool, non-finite
-# input, throwing stream hooks, DIARIZE and LANGID roles, VAD segmentation
+# input, throwing stream hooks, DIARIZE, LANGID, VAD (segmentation,
+# lookahead) and TURN roles
 # -----------------------------------------------------------------------------
 
-foreach(_t role_resolve run_on_threads nonfinite_input stream_hook_throw diarize_dispatch langid_dispatch vad_segments)
+foreach(_t role_resolve run_on_threads nonfinite_input stream_hook_throw diarize_dispatch langid_dispatch vad_segments vad_lookahead turn_dispatch)
     add_executable(transcribe_${_t}_unit ${_t}_unit.cpp)
     target_link_libraries(transcribe_${_t}_unit PRIVATE transcribe)
     target_include_directories(transcribe_${_t}_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -605,12 +647,25 @@ set(TRANSCRIBE_FIXTURE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/corrupt_magic.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_v3.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_prompt.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_streaming.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_streaming_cache_aware.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_streaming_buffered.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tokenizer_minimal_prompt_buffered.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_cohere_minimal.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_cohere_v2_minimal.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_granite5_ctc_minimal.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_minimal.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_multilingual_v2_minimal.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_multilingual_v2_duplicate.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_odd_qdim.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_even_conv_kernel.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_zero_downsampling.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_intermediate_downsampling.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_mixed_qdim.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_symmetric_frontend.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_short_stage_array.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_gigaam_v4_bad_squeezeformer.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_qwen3_asr_minimal.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_ecapa_tdnn_minimal.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_ecapa_tdnn_q8_0.gguf
@@ -618,7 +673,10 @@ set(TRANSCRIBE_FIXTURE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_ecapa_tdnn_bad_hop0.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_ecapa_tdnn_bad_win_gt_fft.gguf
     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_silero_vad.gguf
-    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_silero_vad_misaligned.gguf)
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_silero_vad_misaligned.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_smart_turn.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_smart_turn_bad_window.gguf
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/arch_sava.gguf)
 
 find_program(TRANSCRIBE_UV uv)
 
@@ -771,6 +829,39 @@ if(TRANSCRIBE_UV)
         SKIP_RETURN_CODE 77)
 
     # -------------------------------------------------------------------------
+    # Source-language gate on a prompt-conditioned parakeet model
+    # -------------------------------------------------------------------------
+    #
+    # Toy one-hot language prompt fixture: unadvertised family aliases
+    # ("en-US", "English", "auto") pass the generic gate on run and
+    # run_batch; a dictionary key on an unadvertised slot ("es-ES") and
+    # unknown codes are UNSUPPORTED_LANGUAGE.
+    add_executable(transcribe_parakeet_prompt_language_unit
+        parakeet_prompt_language_unit.cpp)
+    target_link_libraries(transcribe_parakeet_prompt_language_unit PRIVATE transcribe)
+    target_compile_definitions(transcribe_parakeet_prompt_language_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+    transcribe_apply_warnings(transcribe_parakeet_prompt_language_unit)
+    add_dependencies(transcribe_parakeet_prompt_language_unit fixtures)
+    add_test(NAME transcribe_parakeet_prompt_language_unit
+        COMMAND transcribe_parakeet_prompt_language_unit)
+
+    # Unified (chunked_limited_with_rc + prompt) gates: stream_begin language
+    # gate, the offline full-attention switch and its env override, and
+    # batch == serial routing past the switch. Reaches internal parakeet
+    # helpers, so it includes src/.
+    add_executable(transcribe_parakeet_unified_gate_unit
+        parakeet_unified_gate_unit.cpp)
+    target_link_libraries(transcribe_parakeet_unified_gate_unit PRIVATE transcribe ggml)
+    target_include_directories(transcribe_parakeet_unified_gate_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_definitions(transcribe_parakeet_unified_gate_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+    transcribe_apply_warnings(transcribe_parakeet_unified_gate_unit)
+    add_dependencies(transcribe_parakeet_unified_gate_unit fixtures)
+    add_test(NAME transcribe_parakeet_unified_gate_unit
+        COMMAND transcribe_parakeet_unified_gate_unit)
+
+    # -------------------------------------------------------------------------
     # Parakeet streaming extension sentinel-reject regression
     # -------------------------------------------------------------------------
     #
@@ -865,6 +956,31 @@ if(TRANSCRIBE_UV)
 endif()
 
 # -----------------------------------------------------------------------------
+# GigaAM-v4 (Zapformer) fixture loader smoke
+# -----------------------------------------------------------------------------
+
+if(TRANSCRIBE_UV)
+    add_executable(transcribe_gigaam_smoke
+        gigaam_smoke.cpp)
+
+    target_link_libraries(transcribe_gigaam_smoke PRIVATE transcribe ggml)
+
+    target_include_directories(transcribe_gigaam_smoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/src)
+
+    target_compile_definitions(transcribe_gigaam_smoke PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+
+    transcribe_apply_warnings(transcribe_gigaam_smoke)
+    add_dependencies(transcribe_gigaam_smoke fixtures)
+
+    add_test(NAME transcribe_gigaam_smoke
+        COMMAND transcribe_gigaam_smoke)
+    set_tests_properties(transcribe_gigaam_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+endif()
+
+# -----------------------------------------------------------------------------
 # ecapa_tdnn (LANGID role) fixture smoke
 # -----------------------------------------------------------------------------
 
@@ -893,6 +1009,22 @@ if(TRANSCRIBE_UV)
 endif()
 
 # -----------------------------------------------------------------------------
+# smart_turn (TURN role) and sava (TURN + VAD roles) fixture smokes
+# -----------------------------------------------------------------------------
+
+if(TRANSCRIBE_UV)
+    foreach(_t smart_turn sava)
+        add_executable(transcribe_${_t}_smoke ${_t}_smoke.cpp)
+        target_link_libraries(transcribe_${_t}_smoke PRIVATE transcribe)
+        target_compile_definitions(transcribe_${_t}_smoke PRIVATE
+            "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+        transcribe_apply_warnings(transcribe_${_t}_smoke)
+        add_dependencies(transcribe_${_t}_smoke fixtures)
+        add_test(NAME transcribe_${_t}_smoke COMMAND transcribe_${_t}_smoke)
+    endforeach()
+endif()
+
+# -----------------------------------------------------------------------------
 # Memory-mapped weights (no_mmap / TRANSCRIBE_NO_MMAP) across the fixture
 # families: mapping decision, mapped-vs-copied equivalence, misaligned and
 # truncated files, two models on one file, Metal when present.
@@ -906,6 +1038,20 @@ if(TRANSCRIBE_UV)
     transcribe_apply_warnings(transcribe_weights_mmap_smoke)
     add_dependencies(transcribe_weights_mmap_smoke fixtures)
     add_test(NAME transcribe_weights_mmap_smoke COMMAND transcribe_weights_mmap_smoke)
+endif()
+
+# -----------------------------------------------------------------------------
+# metadata_only loads across the fixture families.
+# -----------------------------------------------------------------------------
+
+if(TRANSCRIBE_UV)
+    add_executable(transcribe_metadata_only_unit metadata_only_unit.cpp)
+    target_link_libraries(transcribe_metadata_only_unit PRIVATE transcribe ggml)
+    target_compile_definitions(transcribe_metadata_only_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+    transcribe_apply_warnings(transcribe_metadata_only_unit)
+    add_dependencies(transcribe_metadata_only_unit fixtures)
+    add_test(NAME transcribe_metadata_only_unit COMMAND transcribe_metadata_only_unit)
 endif()
 
 # -----------------------------------------------------------------------------
@@ -972,6 +1118,34 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
     set_tests_properties(transcribe_granite5_ctc_e2e_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
 
+    # GigaAM-v4 (Zapformer) public-ABI transcript gate, single and batched.
+    add_executable(transcribe_gigaam_v4_e2e_smoke
+        gigaam_v4_e2e_smoke.cpp)
+
+    # ggml for gguf.h: the test reads general.file_type to pick its checks.
+    target_link_libraries(transcribe_gigaam_v4_e2e_smoke
+        PRIVATE transcribe transcribe-common-example ggml)
+
+    target_compile_definitions(transcribe_gigaam_v4_e2e_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+
+    transcribe_apply_warnings(transcribe_gigaam_v4_e2e_smoke)
+
+    add_test(NAME transcribe_gigaam_v4_e2e_smoke
+        COMMAND transcribe_gigaam_v4_e2e_smoke)
+    set_tests_properties(transcribe_gigaam_v4_e2e_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # Offline Multilingual-v2 language hints and public-ABI batch parity.
+    add_executable(transcribe_gigaam_multilingual_v2_smoke gigaam_multilingual_v2_smoke.cpp)
+    target_compile_options(transcribe_gigaam_multilingual_v2_smoke PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+    target_link_libraries(transcribe_gigaam_multilingual_v2_smoke PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_gigaam_multilingual_v2_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+    transcribe_apply_warnings(transcribe_gigaam_multilingual_v2_smoke)
+    add_test(NAME transcribe_gigaam_multilingual_v2_smoke COMMAND transcribe_gigaam_multilingual_v2_smoke)
+    set_tests_properties(transcribe_gigaam_multilingual_v2_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
     # Real-model GigaAM workspace-retention regression.
     add_executable(transcribe_gigaam_workspace_release_smoke
         gigaam_workspace_release_smoke.cpp)
@@ -1022,6 +1196,33 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
     add_test(NAME transcribe_parakeet_buffered_stream_eos_smoke
         COMMAND transcribe_parakeet_buffered_stream_eos_smoke)
     set_tests_properties(transcribe_parakeet_buffered_stream_eos_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # Unified-model offline switch (batch == serial around the full-attention
+    # limit) and an off-menu buffered tuple; skips without the unified model.
+    add_executable(transcribe_parakeet_unified_real_smoke
+        parakeet_unified_real_smoke.cpp)
+    target_link_libraries(transcribe_parakeet_unified_real_smoke
+        PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_parakeet_unified_real_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+    transcribe_apply_warnings(transcribe_parakeet_unified_real_smoke)
+    add_test(NAME transcribe_parakeet_unified_real_smoke
+        COMMAND transcribe_parakeet_unified_real_smoke)
+    set_tests_properties(transcribe_parakeet_unified_real_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # SenseVoice "auto" alias at the generic language gate.
+    add_executable(transcribe_sensevoice_language_gate_smoke
+        sensevoice_language_gate_smoke.cpp)
+    target_link_libraries(transcribe_sensevoice_language_gate_smoke
+        PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_sensevoice_language_gate_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+    transcribe_apply_warnings(transcribe_sensevoice_language_gate_smoke)
+    add_test(NAME transcribe_sensevoice_language_gate_smoke
+        COMMAND transcribe_sensevoice_language_gate_smoke)
+    set_tests_properties(transcribe_sensevoice_language_gate_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
 endif()
 
@@ -1443,6 +1644,13 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
         set_tests_properties(${_target} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    # MOSS max_audio_ms vs session limits. Gated by TRANSCRIBE_MOSS_GGUF (RC 77).
+    add_executable(transcribe_moss_real_smoke moss_real_smoke.cpp)
+    target_link_libraries(transcribe_moss_real_smoke PRIVATE transcribe)
+    transcribe_apply_warnings(transcribe_moss_real_smoke)
+    add_test(NAME transcribe_moss_real_smoke COMMAND transcribe_moss_real_smoke)
+    set_tests_properties(transcribe_moss_real_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
     # BPE encoder parity test (TRANSCRIBE_QWEN3_ASR_0_6B_GGUF gated).
     # Loads the real 0.6B tokenizer and compares Tokenizer::encode and
     # encode_language_prefix output against HF-generated expected ids
@@ -1509,35 +1717,19 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
     set_tests_properties(transcribe_sortformer_diarize_unit PROPERTIES
         SKIP_RETURN_CODE 77)
 
-    # Nemotron-3 Diarization through the same SFST run ext: preset menu,
-    # rejection of HIGH_LATENCY (no v3 point), ext-vs-env parity. Gated by
-    # TRANSCRIBE_NEMOTRON3_DIAR_GGUF (RC 77 skip).
-    add_executable(transcribe_nemotron3_diar_ext_unit
-        nemotron3_diar_ext_unit.cpp)
-    target_link_libraries(transcribe_nemotron3_diar_ext_unit
+    # Nemotron-3-Diarization on the DIARIZE role: golden segments, N3DD preset
+    # ext vs env, pre-clear rejection, sub-hop input, abort.
+    # Gated by TRANSCRIBE_NEMOTRON3_DIAR_GGUF (RC 77 skip).
+    add_executable(transcribe_nemotron3_diar_diarize_unit
+        nemotron3_diar_diarize_unit.cpp)
+    target_link_libraries(transcribe_nemotron3_diar_diarize_unit
         PRIVATE transcribe transcribe-common-example)
-    target_compile_definitions(transcribe_nemotron3_diar_ext_unit PRIVATE
+    target_compile_definitions(transcribe_nemotron3_diar_diarize_unit PRIVATE
         "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
-    transcribe_apply_warnings(transcribe_nemotron3_diar_ext_unit)
-    add_test(NAME transcribe_nemotron3_diar_ext_unit
-        COMMAND transcribe_nemotron3_diar_ext_unit)
-    set_tests_properties(transcribe_nemotron3_diar_ext_unit PROPERTIES
-        SKIP_RETURN_CODE 77)
-
-    # Nemotron-3 Diarization push-audio streaming (SFLV, STREAM slot):
-    # streamed rows equal the batch run at the same preset for 1-sample to
-    # 1 s feeds, mid-stream rows only report final output. Gated by
-    # TRANSCRIBE_NEMOTRON3_DIAR_GGUF (RC 77 skip).
-    add_executable(transcribe_nemotron3_diar_stream_unit
-        nemotron3_diar_stream_unit.cpp)
-    target_link_libraries(transcribe_nemotron3_diar_stream_unit
-        PRIVATE transcribe transcribe-common-example)
-    target_compile_definitions(transcribe_nemotron3_diar_stream_unit PRIVATE
-        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
-    transcribe_apply_warnings(transcribe_nemotron3_diar_stream_unit)
-    add_test(NAME transcribe_nemotron3_diar_stream_unit
-        COMMAND transcribe_nemotron3_diar_stream_unit)
-    set_tests_properties(transcribe_nemotron3_diar_stream_unit PROPERTIES
+    transcribe_apply_warnings(transcribe_nemotron3_diar_diarize_unit)
+    add_test(NAME transcribe_nemotron3_diar_diarize_unit
+        COMMAND transcribe_nemotron3_diar_diarize_unit)
+    set_tests_properties(transcribe_nemotron3_diar_diarize_unit PROPERTIES
         SKIP_RETURN_CODE 77)
 
     # ecapa_tdnn on the LANGID role: label table, aliases, top-1 on the
@@ -1570,6 +1762,41 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
     add_test(NAME transcribe_silero_vad_real_smoke
         COMMAND transcribe_silero_vad_real_smoke)
     set_tests_properties(transcribe_silero_vad_real_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # sava on the TURN and VAD roles: the golden clip score, stream == run
+    # bit for bit, the VAD speech track, feed_batch, for the F32, F16 and
+    # Q8_0 GGUFs. Gated by TRANSCRIBE_SAVA_GGUF / _F16_GGUF / _Q8_0_GGUF,
+    # else models/sava/ (RC 77 skip).
+    add_executable(transcribe_sava_real_smoke
+        sava_real_smoke.cpp)
+    target_link_libraries(transcribe_sava_real_smoke
+        PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_sava_real_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\""
+        "TRANSCRIBE_SAVA_DEFAULT_GGUF=\"${CMAKE_SOURCE_DIR}/models/sava/sava-F32.gguf\""
+        "TRANSCRIBE_SAVA_DEFAULT_F16_GGUF=\"${CMAKE_SOURCE_DIR}/models/sava/sava-F16.gguf\""
+        "TRANSCRIBE_SAVA_DEFAULT_Q8_0_GGUF=\"${CMAKE_SOURCE_DIR}/models/sava/sava-Q8_0.gguf\"")
+    transcribe_apply_warnings(transcribe_sava_real_smoke)
+    add_test(NAME transcribe_sava_real_smoke
+        COMMAND transcribe_sava_real_smoke)
+    set_tests_properties(transcribe_sava_real_smoke PROPERTIES
+        SKIP_RETURN_CODE 77)
+
+    # smart_turn on the TURN role: clip scores against onnxruntime, decisions,
+    # threshold override and the 8 s crop. Gated by TRANSCRIBE_SMART_TURN_GGUF,
+    # else models/smart-turn-v3.2/ (RC 77 skip).
+    add_executable(transcribe_smart_turn_real_smoke
+        smart_turn_real_smoke.cpp)
+    target_link_libraries(transcribe_smart_turn_real_smoke
+        PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_smart_turn_real_smoke PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\""
+        "TRANSCRIBE_SMART_TURN_DEFAULT_GGUF=\"${CMAKE_SOURCE_DIR}/models/smart-turn-v3.2/smart-turn-v3.2-F32.gguf\"")
+    transcribe_apply_warnings(transcribe_smart_turn_real_smoke)
+    add_test(NAME transcribe_smart_turn_real_smoke
+        COMMAND transcribe_smart_turn_real_smoke)
+    set_tests_properties(transcribe_smart_turn_real_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
 endif()
 

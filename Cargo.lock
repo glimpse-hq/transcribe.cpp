@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp"
-version = "0.4.2"
+version = "0.6.0"
 dependencies = [
  "hound",
  "log",
@@ -369,13 +369,23 @@ dependencies = [
  "serde_json",
  "thiserror",
  "transcribe-cpp-sys",
+ "transcribe-cpp-types",
 ]
 
 [[package]]
 name = "transcribe-cpp-sys"
-version = "0.4.2"
+version = "0.6.0"
 dependencies = [
  "cmake",
+ "serde_json",
+]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+dependencies = [
+ "postcard",
+ "serde",
  "serde_json",
 ]
 

@@ -1845,24 +1845,12 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
-transcribe_status load(Loader & loader, const transcribe_model_load_params * params, transcribe_model ** out_model) {
-    transcribe_model * model = nullptr;
-    if (const auto st = load_header(loader, params, &model); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    std::unique_ptr<CohereV2Model> owned(static_cast<CohereV2Model *>(model));
-    if (const auto st = load_weights(loader, params, owned.get()); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    *out_model = owned.release();
-    return TRANSCRIBE_OK;
-}
-
 }  // namespace
 
 extern const Arch arch = {
     /* .name             = */ "cohere_v2",
-    /* .load             = */ load,
+    /* .load_header      = */ load_header,
+    /* .load_weights     = */ load_weights,
     /* .init_context     = */ init_context,
     /* .run              = */ run,
     /* .run_batch        = */ run_batch,

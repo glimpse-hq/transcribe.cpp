@@ -66,8 +66,8 @@ EncoderBuild build_encoder_graph(ggml_context *         compute_ctx,
                                  const WhisperHParams & hp,
                                  int                    n_mel_frames,
                                  bool                   use_flash    = true,
+                                 const char *           backend_name = "",
                                  ggml_tensor *          attn_k       = nullptr,
-                                 ggml_tensor *          attn_v       = nullptr,
-                                 const char *           backend_name = "");
+                                 ggml_tensor *          attn_v       = nullptr);
 
 }  // namespace transcribe::whisper

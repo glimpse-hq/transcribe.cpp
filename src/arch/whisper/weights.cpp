@@ -211,74 +211,7 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
         hp.alignment_heads.clear();
     }
 
-    // Frontend.
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.type", kFamilyTag, hp.fe_type); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.num_mels", kFamilyTag, hp.fe_num_mels);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.sample_rate", kFamilyTag, hp.fe_sample_rate);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.n_fft", kFamilyTag, hp.fe_n_fft); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.win_length", kFamilyTag, hp.fe_win_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.hop_length", kFamilyTag, hp.fe_hop_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.window", kFamilyTag, hp.fe_window); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.normalize", kFamilyTag, hp.fe_normalize);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.dither", kFamilyTag, 0.0f, hp.fe_dither);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.pre_emphasis", kFamilyTag, 0.0f, hp.fe_pre_emphasis);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_min", kFamilyTag, 0.0f, hp.fe_f_min);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_max", kFamilyTag, 8000.0f, hp.fe_f_max);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_string_kv(gguf, "stt.frontend.pad_mode", kFamilyTag, "reflect", hp.fe_pad_mode);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_bool_kv(gguf, "stt.frontend.center", kFamilyTag, true, hp.fe_center);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_string_kv(gguf, "stt.frontend.mel_norm", kFamilyTag, "slaney", hp.fe_mel_norm);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.chunk_length", kFamilyTag, hp.fe_chunk_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.n_samples", kFamilyTag, hp.fe_n_samples);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.nb_max_frames", kFamilyTag, hp.fe_nb_max_frames);
-        st != TRANSCRIBE_OK) {
+    if (auto st = read_whisper_frontend_hparams(gguf, hp); st != TRANSCRIBE_OK) {
         return st;
     }
 
@@ -364,6 +297,89 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
                 "must be set");
         return TRANSCRIBE_ERR_GGUF;
     }
+    if (hp.fe_num_mels != hp.enc_num_mel_bins) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend num_mels (%d) != encoder num_mel_bins (%d)",
+                hp.fe_num_mels, hp.enc_num_mel_bins);
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status read_whisper_frontend_hparams(const gguf_context * gguf, WhisperHParams & hp) {
+    if (gguf == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.type", kFamilyTag, hp.fe_type); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.num_mels", kFamilyTag, hp.fe_num_mels);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.sample_rate", kFamilyTag, hp.fe_sample_rate);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.n_fft", kFamilyTag, hp.fe_n_fft); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.win_length", kFamilyTag, hp.fe_win_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.hop_length", kFamilyTag, hp.fe_hop_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.window", kFamilyTag, hp.fe_window); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.normalize", kFamilyTag, hp.fe_normalize);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.dither", kFamilyTag, 0.0f, hp.fe_dither);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.pre_emphasis", kFamilyTag, 0.0f, hp.fe_pre_emphasis);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_min", kFamilyTag, 0.0f, hp.fe_f_min);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_max", kFamilyTag, 8000.0f, hp.fe_f_max);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_string_kv(gguf, "stt.frontend.pad_mode", kFamilyTag, "reflect", hp.fe_pad_mode);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_bool_kv(gguf, "stt.frontend.center", kFamilyTag, true, hp.fe_center);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_string_kv(gguf, "stt.frontend.mel_norm", kFamilyTag, "slaney", hp.fe_mel_norm);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.chunk_length", kFamilyTag, hp.fe_chunk_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.n_samples", kFamilyTag, hp.fe_n_samples);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.nb_max_frames", kFamilyTag, hp.fe_nb_max_frames);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+
     if (hp.fe_num_mels <= 0 || hp.fe_sample_rate <= 0 || hp.fe_n_fft <= 0 || hp.fe_win_length <= 0 ||
         hp.fe_hop_length <= 0) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend dimensions must be positive");
@@ -377,11 +393,6 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
                 "whisper: frontend win_length (%d) != n_fft (%d); "
                 "only full-length window is supported",
                 hp.fe_win_length, hp.fe_n_fft);
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (hp.fe_num_mels != hp.enc_num_mel_bins) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend num_mels (%d) != encoder num_mel_bins (%d)",
-                hp.fe_num_mels, hp.enc_num_mel_bins);
         return TRANSCRIBE_ERR_GGUF;
     }
     if (hp.fe_type != "mel") {
@@ -508,10 +519,10 @@ constexpr const char * kTag = kFamilyTag;
 
 }  // namespace
 
-transcribe_status build_whisper_weights(ggml_context *         ctx_meta,
-                                        const WhisperHParams & hp,
-                                        WhisperWeights &       weights,
-                                        bool                   include_encoder) {
+transcribe_status build_whisper_encoder_weights(ggml_context *         ctx_meta,
+                                                const WhisperHParams & hp,
+                                                WhisperWeights &       weights,
+                                                bool                   frontend_only) {
     if (ctx_meta == nullptr) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -520,55 +531,69 @@ transcribe_status build_whisper_weights(ggml_context *         ctx_meta,
     const int64_t n_mel      = hp.enc_num_mel_bins;
     const int64_t enc_ff     = hp.enc_ffn_dim;
     const int64_t src_pos    = hp.enc_max_source_positions;
-    const int64_t dec_h      = hp.dec_d_model;
-    const int64_t dec_ff     = hp.dec_ffn_dim;
-    const int64_t tgt_pos    = hp.dec_max_target_positions;
-    const int64_t vocab_size = hp.dec_vocab_size;
     const int64_t n_fft_half = hp.fe_n_fft / 2 + 1;
 
     // ----- frontend (mel filterbank + hann window) -----
     GET_F32(weights.frontend.mel_filterbank, "frontend.mel_filterbank", n_fft_half, n_mel);
     GET_F32(weights.frontend.window, "frontend.window", hp.fe_n_fft);
-
-    if (include_encoder) {
-        // ----- encoder conv stem -----
-        // Conv1d kernels: PyTorch [out, in, K] -> ggml ne=[K, in, out].
-        GET_CONV(weights.enc_stem.conv0_w, "enc.conv.0.weight", 3, n_mel, d_model);
-        GET_F32(weights.enc_stem.conv0_b, "enc.conv.0.bias", d_model);
-        GET_CONV(weights.enc_stem.conv1_w, "enc.conv.1.weight", 3, d_model, d_model);
-        GET_F32(weights.enc_stem.conv1_b, "enc.conv.1.bias", d_model);
-
-        // ----- encoder top (pos emb + final LN) -----
-        // pos_emb is nn.Embedding weight [max_source_positions, d_model] ->
-        // ggml ne = [d_model, max_source_positions].
-        GET_F32(weights.enc_top.pos_emb_w, "enc.pos_emb.weight", d_model, src_pos);
-        GET_F32(weights.enc_top.final_norm_w, "enc.final_norm.weight", d_model);
-        GET_F32(weights.enc_top.final_norm_b, "enc.final_norm.bias", d_model);
-
-        // ----- encoder blocks -----
-        weights.enc_blocks.assign(hp.enc_n_layers, WhisperEncBlock{});
-        for (int i = 0; i < hp.enc_n_layers; ++i) {
-            auto & b = weights.enc_blocks[i];
-
-            GET_F32(b.norm_attn_w, lname("enc.blocks.%d.norm_attn.weight", i), d_model);
-            GET_F32(b.norm_attn_b, lname("enc.blocks.%d.norm_attn.bias", i), d_model);
-
-            GET_LIN(b.attn_q_w, lname("enc.blocks.%d.attn.q.weight", i), d_model, d_model);
-            GET_F32(b.attn_q_b, lname("enc.blocks.%d.attn.q.bias", i), d_model);
-            GET_LIN(b.attn_k_w, lname("enc.blocks.%d.attn.k.weight", i), d_model, d_model);  // no bias
-            GET_LIN(b.attn_v_w, lname("enc.blocks.%d.attn.v.weight", i), d_model, d_model);
-            GET_F32(b.attn_v_b, lname("enc.blocks.%d.attn.v.bias", i), d_model);
-            GET_LIN(b.attn_out_w, lname("enc.blocks.%d.attn.out.weight", i), d_model, d_model);
-            GET_F32(b.attn_out_b, lname("enc.blocks.%d.attn.out.bias", i), d_model);
-
-            GET_F32(b.norm_ffn_w, lname("enc.blocks.%d.norm_ffn.weight", i), d_model);
-            GET_F32(b.norm_ffn_b, lname("enc.blocks.%d.norm_ffn.bias", i), d_model);
-            GET_LIN(b.ffn_fc1_w, lname("enc.blocks.%d.ffn.fc1.weight", i), d_model, enc_ff);
-            GET_F32(b.ffn_fc1_b, lname("enc.blocks.%d.ffn.fc1.bias", i), enc_ff);
-            GET_LIN(b.ffn_fc2_w, lname("enc.blocks.%d.ffn.fc2.weight", i), enc_ff, d_model);
-            GET_F32(b.ffn_fc2_b, lname("enc.blocks.%d.ffn.fc2.bias", i), d_model);
-        }
+    if (frontend_only) {
+        return TRANSCRIBE_OK;
     }
+
+    // ----- encoder conv stem -----
+    // Conv1d kernels: PyTorch [out, in, K] -> ggml ne=[K, in, out].
+    GET_CONV(weights.enc_stem.conv0_w, "enc.conv.0.weight", 3, n_mel, d_model);
+    GET_F32(weights.enc_stem.conv0_b, "enc.conv.0.bias", d_model);
+    GET_CONV(weights.enc_stem.conv1_w, "enc.conv.1.weight", 3, d_model, d_model);
+    GET_F32(weights.enc_stem.conv1_b, "enc.conv.1.bias", d_model);
+
+    // ----- encoder top (pos emb + final LN) -----
+    // pos_emb is nn.Embedding weight [max_source_positions, d_model] ->
+    // ggml ne = [d_model, max_source_positions].
+    GET_F32(weights.enc_top.pos_emb_w, "enc.pos_emb.weight", d_model, src_pos);
+    GET_F32(weights.enc_top.final_norm_w, "enc.final_norm.weight", d_model);
+    GET_F32(weights.enc_top.final_norm_b, "enc.final_norm.bias", d_model);
+
+    // ----- encoder blocks -----
+    weights.enc_blocks.assign(hp.enc_n_layers, WhisperEncBlock{});
+    for (int i = 0; i < hp.enc_n_layers; ++i) {
+        auto & b = weights.enc_blocks[i];
+
+        GET_F32(b.norm_attn_w, lname("enc.blocks.%d.norm_attn.weight", i), d_model);
+        GET_F32(b.norm_attn_b, lname("enc.blocks.%d.norm_attn.bias", i), d_model);
+
+        GET_LIN(b.attn_q_w, lname("enc.blocks.%d.attn.q.weight", i), d_model, d_model);
+        GET_F32(b.attn_q_b, lname("enc.blocks.%d.attn.q.bias", i), d_model);
+        GET_LIN(b.attn_k_w, lname("enc.blocks.%d.attn.k.weight", i), d_model, d_model);  // no bias
+        GET_LIN(b.attn_v_w, lname("enc.blocks.%d.attn.v.weight", i), d_model, d_model);
+        GET_F32(b.attn_v_b, lname("enc.blocks.%d.attn.v.bias", i), d_model);
+        GET_LIN(b.attn_out_w, lname("enc.blocks.%d.attn.out.weight", i), d_model, d_model);
+        GET_F32(b.attn_out_b, lname("enc.blocks.%d.attn.out.bias", i), d_model);
+
+        GET_F32(b.norm_ffn_w, lname("enc.blocks.%d.norm_ffn.weight", i), d_model);
+        GET_F32(b.norm_ffn_b, lname("enc.blocks.%d.norm_ffn.bias", i), d_model);
+        GET_LIN(b.ffn_fc1_w, lname("enc.blocks.%d.ffn.fc1.weight", i), d_model, enc_ff);
+        GET_F32(b.ffn_fc1_b, lname("enc.blocks.%d.ffn.fc1.bias", i), enc_ff);
+        GET_LIN(b.ffn_fc2_w, lname("enc.blocks.%d.ffn.fc2.weight", i), enc_ff, d_model);
+        GET_F32(b.ffn_fc2_b, lname("enc.blocks.%d.ffn.fc2.bias", i), d_model);
+    }
+
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status build_whisper_weights(ggml_context *         ctx_meta,
+                                        const WhisperHParams & hp,
+                                        WhisperWeights &       weights,
+                                        bool                   include_encoder) {
+    if (auto st = build_whisper_encoder_weights(ctx_meta, hp, weights, /*frontend_only=*/!include_encoder);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    const int64_t dec_h      = hp.dec_d_model;
+    const int64_t dec_ff     = hp.dec_ffn_dim;
+    const int64_t tgt_pos    = hp.dec_max_target_positions;
+    const int64_t vocab_size = hp.dec_vocab_size;
 
     // ----- decoder top -----
     // Token embedding: PyTorch [vocab, dec_h] -> ggml ne = [dec_h, vocab].

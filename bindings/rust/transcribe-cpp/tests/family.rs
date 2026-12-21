@@ -18,14 +18,12 @@ mod common;
 
 use transcribe_cpp::sys::{
     TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM, TRANSCRIBE_EXT_KIND_PARAKEET_RUN,
-    TRANSCRIBE_EXT_KIND_PARAKEET_STREAM, TRANSCRIBE_EXT_KIND_SORTFORMER_LIVE,
-    TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM,
+    TRANSCRIBE_EXT_KIND_PARAKEET_STREAM, TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM,
 };
 use transcribe_cpp::{
-    DiarizeExtension, DiarizeOptions, DiarizeStreamExtension, DiarizeStreamOptions, Error, ExtSlot,
-    Model, ParakeetBufferedStreamOptions, ParakeetRunOptions, ParakeetStreamOptions, RunExtension,
-    RunOptions, SortformerDiarizeOptions, SortformerLiveOptions, SortformerPreset, Stream,
-    StreamExtension, StreamOptions, StreamState, VoxtralRealtimeStreamOptions,
+    DiarizeExtension, DiarizeOptions, Error, ExtSlot, Model, Nemotron3DiarDiarizeOptions,
+    Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetRunOptions, ParakeetStreamOptions,
+    RunExtension, RunOptions, Stream, StreamExtension, StreamOptions, VoxtralRealtimeStreamOptions,
 };
 
 /// Feed the first ~2 s of `pcm` in 100 ms chunks, finalize, and return
@@ -252,62 +250,32 @@ fn voxtral_realtime_streams_with_extension() {
 }
 
 #[test]
-fn nemotron3_diar_live_rows_match_run() {
+fn owned_diarize_stream_matches_run() {
     let (Some(model_path), Some(pcm)) =
         (common::smoke_nemotron3_diar_model(), common::diar_audio())
     else {
-        eprintln!("skip nemotron3_diar_live_rows_match_run: model/audio absent");
+        eprintln!("skip owned_diarize_stream_matches_run: model/audio absent");
         return;
     };
-    let model = Model::load(&model_path).unwrap();
-    assert!(model.accepts_ext(ExtSlot::DiarizeStream, TRANSCRIBE_EXT_KIND_SORTFORMER_LIVE));
-    assert!(!model.accepts_ext(ExtSlot::Stream, TRANSCRIBE_EXT_KIND_SORTFORMER_LIVE));
-    let mut session = model.diarize_session().unwrap();
-
-    let run = DiarizeOptions {
-        family: Some(DiarizeExtension::Sortformer(SortformerDiarizeOptions {
-            preset: Some(SortformerPreset::LowLatency),
-        })),
-    };
-    let want = session.run(&pcm, &run).unwrap();
-    assert!(!want.is_empty());
-
-    let opts = DiarizeStreamOptions {
-        family: Some(DiarizeStreamExtension::SortformerLive(
-            SortformerLiveOptions {
-                preset: Some(SortformerPreset::LowLatency),
+    let options = DiarizeOptions {
+        family: Some(DiarizeExtension::Nemotron3Diar(
+            Nemotron3DiarDiarizeOptions {
+                preset: Some(Nemotron3DiarPreset::LowLatency),
             },
         )),
     };
-    let mut stream = session.into_stream(&opts).map_err(|(e, _)| e).unwrap();
-    let mut saw_rows = false;
-    for piece in pcm.chunks(8_000) {
-        let update = stream.feed(piece).unwrap();
-        for row in stream.segments() {
-            saw_rows = true;
-            // Closed rows are final rows; an open row (t1 == frontier) is the
-            // start of one.
-            let open = row.t1_ms == update.audio_committed_ms;
-            assert!(want.iter().any(|w| w.speaker_id == row.speaker_id
-                && w.t0_ms == row.t0_ms
-                && if open {
-                    w.t1_ms >= row.t1_ms
-                } else {
-                    w.t1_ms == row.t1_ms
-                }));
-        }
-    }
-    assert!(saw_rows, "no rows before finalize");
-    assert!(stream.finalize().unwrap().is_final);
-    assert_eq!(stream.state(), StreamState::Finished);
     // `p` is NaN (no confidence), so compare the timing and speaker fields.
     let key = |rows: &[transcribe_cpp::SpeakerSegment]| {
         rows.iter()
             .map(|r| (r.t0_ms, r.t1_ms, r.speaker_id))
             .collect::<Vec<_>>()
     };
-    assert_eq!(key(&stream.segments()), key(&want));
-    // The session comes back idle and runs batch again.
-    let mut session = stream.into_session();
-    assert_eq!(key(&session.run(&pcm, &run).unwrap()), key(&want));
+    let mut session = Model::load(&model_path).unwrap().diarize_session().unwrap();
+    let want = session.run(&pcm, &options).unwrap();
+    assert!(!want.is_empty());
+    let mut stream = session.into_stream(&options).unwrap();
+    for piece in pcm.chunks(8_000) {
+        stream.feed(piece).unwrap();
+    }
+    assert_eq!(key(&stream.flush().unwrap().segments), key(&want));
 }

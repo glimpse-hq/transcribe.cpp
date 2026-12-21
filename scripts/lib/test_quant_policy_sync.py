@@ -81,9 +81,6 @@ NORM = [
     "tf.blocks.0.norm_1.weight",            # sortformer transformer post-LN (norm_ prefix)
     "tf.blocks.0.attn.q.bias",              # sortformer transformer attn bias (.bias)
     "diar.spk_head.bias",                   # sortformer diarization head bias (.bias)
-    "diar.silence_emb",                     # nemotron3_diar learned AOSC silence slot
-    "enc.norm_in.weight",                   # nemotron3_diar input LayerNorm
-    "enc.blocks.0.norm_attn.weight",        # nemotron3_diar pre-LN attention norm
     "dec.pos_enc",                          # cohere sinusoidal pos table
     "enc.pos_emb.weight",                   # whisper encoder pos_emb
     "dec.pos_emb.weight",                   # whisper decoder pos_emb
@@ -91,6 +88,20 @@ NORM = [
     "frontend.window",                      # window frontend buffer
     "blk.1.tdnn1.bn.scale",                 # ecapa_tdnn folded BN affine (.bn.)
     "blk.1.res2.0.conv.bias",               # ecapa_tdnn conv bias (.bias)
+    "frontend.dft_basis",                   # sava windowed DFT basis
+    "rope.freqs",                           # sava RoPE frequency table
+    "trunk.0.ssm.a",                        # sava Mamba-2 A (F32-only ggml_ssm_scan)
+    "trunk.0.ssm.d",                        # sava Mamba-2 D skip
+    "trunk.0.ssm.conv1d.weight",            # sava Mamba-2 conv (F32-only ggml_ssm_conv)
+    "head.turn.speech_embed.weight",        # sava speech-probability embedding
+    "trunk.0.norm_mix.weight",              # sava block norm (norm_ prefix)
+    "head.cls.1.weight",                    # smart_turn classifier LayerNorm scale
+    "head.cls.1.bias",                      # smart_turn classifier LayerNorm bias (.bias)
+    "head.pool.2.weight",                   # smart_turn one-row pooling-score projection
+    "head.cls.6.weight",                    # smart_turn one-row logit projection
+    "diar.sil_emb",                         # nemotron3_diar AOSC silence embedding
+    "enc.embed.norm.weight",                # nemotron3_diar pre-block LN (dot separator)
+    "enc.blocks.0.norm_1.weight",           # nemotron3_diar pre-LN block norm (norm_ prefix)
     "ts.ctc.weight",                        # cohere_v2 CTC word-timestamp head (2-D)
     "ts.boundary.enc_proj.weight",          # cohere_v2 boundary head projection
     "ts.boundary.subframe_emb",             # cohere_v2 boundary head sub-frame table
@@ -124,6 +135,7 @@ CONV = [
     "blk.1.res2.0.conv.weight",             # ecapa_tdnn tap-major k>1 kernel
     "vad.proj.weight",                      # parakeet-ultra VAD head 1x1 conv
     "vad.ctx.weight",                       # parakeet-ultra VAD head k=5 conv
+    "diar.upsample.conv.weight",            # nemotron3_diar subpixel Conv1d (k=3)
 ]
 
 # Linear / Embed: ggml_mul_mat operands and the decoder token embedding.
@@ -138,9 +150,6 @@ LINEAR = [
     "tf.blocks.0.ff.in.weight",             # sortformer transformer FFN matrix
     "diar.encoder_proj.weight",             # sortformer 512->192 projection
     "diar.spk_head.weight",                 # sortformer diarization head (4 sigmoid outputs)
-    "enc.embed.proj.weight",                # nemotron3_diar 8-frame stacking projection
-    "diar.upsample.tap1.weight",            # nemotron3_diar sub-pixel upsampler tap
-    "diar.head.out.weight",                 # nemotron3_diar 8-speaker output head
     # granite/granite5_ctc Shaw relative-position table, [head_dim, 2*max+1].
     # NOT a near-miss for the ".pos_emb.weight" Norm rule above: the separator
     # before "pos_emb" is an underscore ("rel_pos_emb"), not a dot, so both
@@ -154,6 +163,12 @@ LINEAR = [
     "blk.1.tdnn1.weight",                   # ecapa_tdnn 1x1 TDNN (a matmul operand)
     "asp.attn.weight",                      # ecapa_tdnn ASP attention 1x1 (NOT .conv.)
     "cls.out.weight",                       # ecapa_tdnn classifier head
+    "trunk.0.ssm.in.weight",                # sava Mamba-2 fused in_proj
+    "head.vad.readout.weight",              # sava VAD readout (NOT the parakeet vad. conv rule)
+    "head.pool.0.weight",                   # smart_turn attention-pooling Linear
+    "head.cls.0.weight",                    # smart_turn classifier Linear (NOT the cls.1 LayerNorm)
+    "enc.blocks.0.attn.qkv.weight",         # nemotron3_diar fused q|k|v projection
+    "enc.pre_encode.proj.weight",           # nemotron3_diar feature-stacking projection
     "enc.blocks.3.ff1.down_proj.weight",    # cohere_v2 SwiGLU down_proj (Linear; the _M one-step bump is a
                                             # preset rule in resolve_target_type, scoped by general.architecture)
     "dec.blocks.0.ffn.down_proj.weight",    # cohere_v2 decoder SwiGLU down_proj (same bump)
@@ -200,6 +215,7 @@ KNOWN_DRIFT = [
     "frontend.cmvn.shift",                  # Norm (sensevoice CMVN)
     "frontend.cmvn.scale",                  # Norm (sensevoice CMVN)
     "enc.embed.weight",                     # Norm (sensevoice prefix-token table)
+    "lang.embed.weight",                    # Norm (gigaam multilingual language-slot table)
     "enc.after_norm.weight",                # Norm (sensevoice trailing LN)
     "tp_encoders.tp_norm.weight",           # Norm (sensevoice tp LN)
     "enc.embedder.comp.log_k",              # Norm (moonshine-streaming asinh scalar)
