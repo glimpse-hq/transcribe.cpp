@@ -16,10 +16,19 @@
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
+#    include <fcntl.h>
+#    include <io.h>
+#endif
+
 // Longer records are a corrupt stream, not audio to allocate for.
 constexpr int32_t k_max_record_samples = 10 * 60 * 16000;
 
 int main(int argc, char ** argv) {
+#ifdef _WIN32
+    // Text mode would end the stream at 0x1a and rewrite \r\n.
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s MODEL.gguf [--threads N] [--backend cpu|auto] < clips.bin\n", argv[0]);
         return 2;

@@ -28,6 +28,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -107,7 +108,7 @@ def bench_cells(quants: str, samples: str, iters: int, warmup: int, name: str) -
     lib = next(Path("/repo/build-shared").rglob("libtranscribe.so"))
     gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                          capture_output=True, text=True, check=False).stdout.strip()
-    res = subprocess.run(["python", "/repo/scripts/diar/bench.py", "--variant", variant, "--library", str(lib),
+    res = subprocess.run([sys.executable, "/repo/scripts/diar/bench.py", "--variant", variant, "--library", str(lib),
                           "--quants", quants, "--backends", "cuda", "--samples", samples,
                           "--iters", str(iters), "--warmup", str(warmup), "--name", name],
                          cwd="/repo", capture_output=True, text=True, check=False)

@@ -85,7 +85,7 @@ def main() -> int:
         """One CLI call per meeting."""
         wav = e["audio"] if Path(e["audio"]).is_absolute() else str(REPO / e["audio"])
         t0 = time.time()
-        with tempfile.TemporaryDirectory(prefix="n3d-cpp-", dir=REPO.parent / "tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="n3d-cpp-") as tmp:
             env = os.environ.copy()
             env["TRANSCRIBE_DUMP_DIR"] = tmp
             cmd = [args.cli, "--backend", args.backend, "-m", args.gguf]

@@ -887,10 +887,10 @@ static transcribe_status build_parakeet_encoder_weights(ggml_context *          
     // The flattened "freq" axis into pre_encode.out is
     // (subsampling_channels * F'), where F' is the freq dim after three
     // k=3 s=2 convs. Padding tracks NeMo's causal_downsampling (inferred
-    // from the attention style — only ChunkedLimited is causal), NOT the
+    // from the attention style - only ChunkedLimited is causal), NOT the
     // conformer conv_context_size:
-    //   non-causal: symmetric (k-1)/2 both sides. 128→64→32→16; 256*16=4096.
-    //   causal:     (left=k-1, right=stride-1). 128→65→33→17; 256*17=4352.
+    //   non-causal: symmetric (k-1)/2 both sides. 128->64->32->16; 256*16=4096.
+    //   causal:     (left=k-1, right=stride-1). 128->65->33->17; 256*17=4352.
     auto pre_encode_F_prime = [&]() {
         const bool causal = (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited);
         const int  k = 3, s = 2;
@@ -909,7 +909,7 @@ static transcribe_status build_parakeet_encoder_weights(ggml_context *          
     // ----- pre_encode -----
     // Conv shapes documented in weights.h. ggml_tensor::ne is fast-to-
     // slow dim order; for an OIHW conv kernel that's [kw, kh, in, out].
-    // 1×1 pointwise convs collapse to [1, 1, in, out].
+    // 1x1 pointwise convs collapse to [1, 1, in, out].
     GET_CONV(weights.pre_encode.conv0_w, "enc.pre_encode.conv.0.weight", 3, 3, 1, channels);
     GET_F32(weights.pre_encode.conv0_b, "enc.pre_encode.conv.0.bias", channels);
     GET_CONV(weights.pre_encode.conv2_w, "enc.pre_encode.conv.2.weight", 3, 3, 1, channels);
@@ -944,7 +944,7 @@ static transcribe_status build_parakeet_encoder_weights(ggml_context *          
         GET_LIN(b.attn_out_w, lname("enc.blocks.%d.attn.linear_out.weight", i), d_model, d_model);
         GET_LIN(b.attn_pos_w, lname("enc.blocks.%d.attn.linear_pos.weight", i), d_model, d_model);
         // pos_bias_u/v are added directly to a fp32 q tensor via
-        // ggml_add — must stay fp32 to avoid a mixed-type broadcast.
+        // ggml_add - must stay fp32 to avoid a mixed-type broadcast.
         GET_F32(b.attn_pos_u, lname("enc.blocks.%d.attn.pos_bias_u", i), head_dim, n_heads);
         GET_F32(b.attn_pos_v, lname("enc.blocks.%d.attn.pos_bias_v", i), head_dim, n_heads);
 

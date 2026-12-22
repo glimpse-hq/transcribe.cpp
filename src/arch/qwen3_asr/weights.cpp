@@ -408,7 +408,7 @@ static transcribe_status build_encoder_weights(ggml_context *         ctx_meta,
     // ----- audio encoder: subsample -----
     //
     // Conv2d(in=1, out=480, k=3, stride=2, pad=1). ggml conv_2d expects
-    // the kernel in (kW, kH, in_ch, out_ch) order — same as PyTorch
+    // the kernel in (kW, kH, in_ch, out_ch) order - same as PyTorch
     // (out, in, kH, kW) after permute/view. find_tensor validates the
     // four dims explicitly.
     GET_CONV(weights.enc_subsample.conv0_w, "enc.conv.0.weight", 3, 3, 1, ds_h);
