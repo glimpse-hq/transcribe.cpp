@@ -451,6 +451,14 @@ static transcribe_status turn_stream_feed_batch_impl(transcribe_turn_session * c
         max_frames  = std::max(max_frames, n_frames[i]);
     }
 
+    // Every listed session can cancel the batch, also one with no frame left to step.
+    const auto aborted = [&] {
+        return std::any_of(sessions, sessions + count, [](transcribe_turn_session * s) { return s->poll_abort(); });
+    };
+    if (aborted()) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+
     if (ops->step_batch == nullptr) {
         // No batched path: step each session's frames in turn, with the
         // caller's sessions[0] thread count as in the batched path.
@@ -460,6 +468,9 @@ static transcribe_status turn_stream_feed_batch_impl(transcribe_turn_session * c
                                             sessions[i]->speech_probs);
                 st != TRANSCRIBE_OK) {
                 return st;
+            }
+            if (aborted()) {
+                return TRANSCRIBE_ERR_ABORTED;
             }
         }
     } else {
@@ -493,6 +504,9 @@ static transcribe_status turn_stream_feed_batch_impl(transcribe_turn_session * c
                     s->speech_probs.push_back(speech[j]);
                 }
                 s->frames_done += 1;
+            }
+            if (aborted()) {
+                return TRANSCRIBE_ERR_ABORTED;
             }
         }
     }
