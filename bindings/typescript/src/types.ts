@@ -119,7 +119,8 @@ export interface TranscriptionResult extends Transcript {
 
 /** Vendor-agnostic device class, orthogonal to {@link BackendInfo.kind}.
  *  `"unknown"` is reported for a device-type value newer than this binding —
- *  distinguish such devices by {@link BackendInfo.deviceId} / name, not this axis. */
+ *  distinguish such devices by {@link BackendInfo.deviceUuid} /
+ *  {@link BackendInfo.deviceId} / name, not this axis. */
 export type DeviceType = "cpu" | "gpu" | "igpu" | "accel" | "unknown";
 
 export interface BackendInfo {
@@ -131,6 +132,9 @@ export interface BackendInfo {
   /** Stable hardware id (PCI bus id) when the backend reports one, else null
    *  (e.g. Metal). */
   deviceId: string | null;
+  /** Device UUID (lower-case 8-4-4-4-12 hex), else null (Vulkan and CUDA
+   *  report one). Not guaranteed unique. */
+  deviceUuid: string | null;
   /** Reported device memory capacity in bytes, or 0 if unreported. */
   memoryTotal: number;
   /** Available device memory in bytes — a snapshot at query time, or 0 if
@@ -138,8 +142,8 @@ export interface BackendInfo {
    *  to refresh; backend-defined and not comparable across device kinds. */
   memoryFree: number;
   /** Process-local registry index for display. Pass this object via
-   *  {@link ModelOptions.device} for exact selection; persist `deviceId`, not
-   *  the index. */
+   *  {@link ModelOptions.device} for exact selection; persist `deviceUuid` or
+   *  `deviceId`, not the index. */
   index: number | null;
 }
 
@@ -156,6 +160,9 @@ export interface ModelOptions {
    *  write a new file and rename it over the old one. The
    *  `TRANSCRIBE_NO_MMAP=1` environment variable forces true. */
   noMmap?: boolean;
+  /** Read only the GGUF header: info calls answer as after a full load;
+   *  opening a session throws InvalidArgument. Default false. */
+  metadataOnly?: boolean;
 }
 
 export interface SessionOptions {
@@ -211,7 +218,7 @@ export type BatchItem =
 
 export type CommitPolicy = "auto" | "on_finalize" | "stable_prefix";
 export type StreamState = "idle" | "active" | "finished" | "failed";
-export type ExtSlot = "run" | "stream" | "diarize_run" | "diarize_stream";
+export type ExtSlot = "run" | "stream" | "diarize_run";
 
 export interface StreamUpdate {
   resultChanged: boolean;
@@ -295,12 +302,25 @@ export type SortformerPreset =
   | "default"
   | "very_high_latency"
   | "high_latency"
-  | "low_latency"
-  | "very_low_latency"
-  | "ultra_low_latency";
+  | "low_latency";
 /** Sortformer options for {@link DiarizeOptions.family} (diarize_run slot). */
 export interface SortformerDiarizeOptions {
   preset?: SortformerPreset;
+}
+/** Nemotron-3-Diarization streaming operating point. Latency = chunk +
+ *  lookahead: "very_high_latency" 30.4 s (the offline point; also
+ *  "default"), "low_latency" 1.04 s, "very_low_latency" 0.64 s,
+ *  "ultra_low_latency" 0.32 s. Smaller chunks cost more compute. */
+export type Nemotron3DiarPreset =
+  | "default"
+  | "very_high_latency"
+  | "low_latency"
+  | "very_low_latency"
+  | "ultra_low_latency";
+/** Nemotron-3-Diarization options for {@link DiarizeOptions.family}
+ *  (diarize_run slot). */
+export interface Nemotron3DiarDiarizeOptions {
+  preset?: Nemotron3DiarPreset;
 }
 
 export type FamilyExtension =
@@ -309,21 +329,24 @@ export type FamilyExtension =
   | ({ kind: "parakeet" } & ParakeetStreamOptions)
   | ({ kind: "parakeet_buffered" } & ParakeetBufferedStreamOptions)
   | ({ kind: "voxtral" } & VoxtralRealtimeStreamOptions)
-  | ({ kind: "sortformer_diarize" } & SortformerDiarizeOptions);
+  | ({ kind: "sortformer_diarize" } & SortformerDiarizeOptions)
+  | ({ kind: "nemotron3_diar_diarize" } & Nemotron3DiarDiarizeOptions);
 
 // ---- roles -----------------------------------------------------------------
 
 /**
  * What a model serves: "asr" (transcription), "diarize" (speaker turns),
- * "langid" (language), "vad" (voice activity).
+ * "langid" (language), "vad" (voice activity), "turn" (end of turn).
  */
-export type Role = "asr" | "diarize" | "langid" | "vad";
+export type Role = "asr" | "diarize" | "langid" | "vad" | "turn";
 
 export interface DiarizeInfo {
   /** Input PCM rate. */
   sampleRate: number;
   /** Speaker ids are in [1, maxSpeakers]. */
   maxSpeakers: number;
+  /** DiarizeSession.stream() is available. */
+  supportsStreaming: boolean;
 }
 
 export interface DiarizeSessionOptions {
@@ -336,6 +359,20 @@ export interface DiarizeOptions {
   signal?: AbortSignal;
   /** A diarize_run-slot family extension (e.g. sortformer_diarize). */
   family?: FamilyExtension;
+}
+
+export interface DiarizeFeedOptions {
+  /** Cancel the call cooperatively. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Every turn since a diarization stream began. A turn with t1Ms === processedMs
+ * is still open; the rest are final. After flush all are closed and equal a run.
+ */
+export interface DiarizeUpdate {
+  segments: SpeakerSegment[];
+  processedMs: number;
 }
 
 export interface LangIdInfo {
@@ -435,4 +472,55 @@ export interface VadResult {
   firstFrame: number;
   /** Speech segments; run only, empty after a feed or flush. */
   segments: VadSegment[];
+}
+
+export interface TurnInfo {
+  /** Input PCM rate (16000). */
+  sampleRate: number;
+  /** The longest audio run looks at; longer audio is scored on its end. 0 = no limit. */
+  maxAudioMs: number;
+  /** Samples per streamed frame; 0 = the model cannot stream (use run). */
+  frameSamples: number;
+  /** Whether the model also returns per-frame speech probabilities. */
+  hasSpeech: boolean;
+  /** The model's default cut-off: the turn has ended when p >= threshold. */
+  threshold: number;
+}
+
+export interface TurnSessionOptions {
+  /** CPU threads; 0 = library default. */
+  nThreads?: number;
+}
+
+/** Options for TurnSession.run. */
+export interface TurnOptions {
+  /** Cancel the run cooperatively. */
+  signal?: AbortSignal;
+  /** Cut-off for `ended`, 0 to 1; omitted (or negative) = the model's TurnInfo.threshold. */
+  threshold?: number;
+}
+
+export interface TurnFeedOptions {
+  /** Cancel the feed / flush cooperatively (a batch feed: every session's stream resets). */
+  signal?: AbortSignal;
+}
+
+/** Per-frame probabilities from a stream feed or flush (copied). */
+export interface TurnStreamResult {
+  /** Turn-end probability of each frame this call completed. */
+  probs: number[];
+  /** Stream frame index of probs[0] (0 after run). */
+  firstFrame: number;
+  /** Speech probability of each frame the model judged in this call; empty without hasSpeech. */
+  speechProbs: number[];
+  /** Stream frame index of speechProbs[0]; may trail firstFrame (speech is judged late). */
+  speechFirstFrame: number;
+}
+
+/** A scored clip (copied). Streaming models also return every frame's probabilities. */
+export interface TurnResult extends TurnStreamResult {
+  /** Probability that the turn has ended at the end of the clip. */
+  p: number;
+  /** Whether p is at or above the threshold. */
+  ended: boolean;
 }

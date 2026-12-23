@@ -21,7 +21,6 @@
 #include "transcribe-meta.h"
 #include "transcribe-prompting.h"
 #include "transcribe-repetition-guard.h"
-#include "transcribe/qwen3_asr.h"
 #include "weights.h"
 
 #ifdef TRANSCRIBE_COREML
@@ -41,15 +40,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
-
-extern "C" void transcribe_qwen3_asr_run_ext_init(transcribe_qwen3_asr_run_ext * ext) {
-    if (ext == nullptr) {
-        return;
-    }
-    std::memset(ext, 0, sizeof(*ext));
-    ext->ext.size = sizeof(*ext);
-    ext->ext.kind = TRANSCRIBE_EXT_KIND_QWEN3_ASR_RUN;
-}
 
 namespace transcribe::qwen3_asr {
 
@@ -95,6 +85,14 @@ constexpr const char k_default_variant[] = "qwen3-asr";
 // Generation reserve: what the input gate keeps free, and the decode-budget floor.
 constexpr int k_gen_reserve = 256;
 
+// Qwen3-ASR's tokenizer fragments dense-script languages: measured 6.0
+// tokens/word for Bengali and 4.6 for Hindi, vs 1.2 for English. Fast speech
+// in those scripts reaches ~21 tokens/s, so the shared 12 tok/s estimate
+// truncates mid-clip (~25 s of continuous Bengali). 45 covers the fastest
+// measured speech with 2x margin; the context ceiling still clamps runaway
+// decodes.
+constexpr int k_transcript_tokens_per_sec = 45;
+
 // Effective decoder context ceiling, in tokens: the model's trained maximum,
 // optionally lowered — never raised — by the caller's session n_ctx knob.
 int qwen3_context_ceiling(int32_t n_ctx_knob, const QwenAsrHParams & hp) {
@@ -130,9 +128,9 @@ int64_t qwen3_max_audio_ms(const QwenAsrHParams & hp) {
 // Forward declarations for helpers defined further down in this file.
 transcribe_status resolve_chat_tokens(const transcribe::Tokenizer & tok, ChatTokens & out);
 
-transcribe_status load(Loader & loader, const transcribe_model_load_params * params, transcribe_model ** out_model) {
-    const int64_t t_load_start = ggml_time_us();
-
+transcribe_status load_header(Loader &                             loader,
+                              const transcribe_model_load_params * params,
+                              transcribe_model **                  out_model) {
     auto m       = std::make_unique<QwenAsrModel>();
     m->arch      = &arch;
     m->t_load_us = 0;
@@ -206,6 +204,13 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr: GGUF tokenizer has no eos_token_id");
         return TRANSCRIBE_ERR_GGUF;
     }
+
+    *out_model = m.release();
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status load_weights(Loader & loader, const transcribe_model_load_params * params, transcribe_model * model) {
+    auto * m = static_cast<QwenAsrModel *>(model);
 
     // Mel frontend (Whisper-style 128-bin log-mel at 16 kHz, 30 s max).
     {
@@ -297,8 +302,6 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
         }
     }
 
-    m->t_load_us = ggml_time_us() - t_load_start;
-    *out_model   = m.release();
     return TRANSCRIBE_OK;
 }
 
@@ -411,41 +414,6 @@ transcribe_status resolve_chat_tokens(const transcribe::Tokenizer & tok, ChatTok
     return TRANSCRIBE_OK;
 }
 
-// The fork's QWRN run extension context: borrowed UTF-8 text for the system
-// turn, at most 4096 bytes and 1024 tokens (excess is INVALID_ARG). It feeds
-// the same system slot as the generic prompting fields (encode_system_context)
-// and is validated here so a bad value is rejected before the run clears.
-transcribe_status ext_context(const Tokenizer & tok, const transcribe_run_params * params, std::string & out) {
-    out.clear();
-    const auto * ext = params != nullptr ? params->family : nullptr;
-    const auto   status =
-        transcribe_ext_check(ext, TRANSCRIBE_EXT_KIND_QWEN3_ASR_RUN, sizeof(transcribe_qwen3_asr_run_ext));
-    if (status != TRANSCRIBE_OK || ext == nullptr) {
-        return status;
-    }
-    const char * context = reinterpret_cast<const transcribe_qwen3_asr_run_ext *>(ext)->context;
-    if (context == nullptr || context[0] == '\0') {
-        return TRANSCRIBE_OK;
-    }
-    size_t length = 0;
-    while (length <= 4096 && context[length] != '\0') {
-        ++length;
-    }
-    if (length > 4096) {
-        return TRANSCRIBE_ERR_INVALID_ARG;
-    }
-    std::vector<int32_t> ids;
-    const auto           encoded = tok.encode(std::string(context, length), ids);
-    if (encoded != TRANSCRIBE_OK) {
-        return encoded;
-    }
-    if (ids.size() > 1024) {
-        return TRANSCRIBE_ERR_INVALID_ARG;
-    }
-    out.assign(context, length);
-    return TRANSCRIBE_OK;
-}
-
 // Build the prompt token sequence + audio-position list, mirroring the
 // Qwen3-ASR chat template at the token level:
 //
@@ -523,13 +491,6 @@ transcribe_status encode_system_context(const transcribe::Tokenizer & tok,
     }
     const std::vector<std::string> terms = transcribe::prompting::terms(params);
     std::string                    ctx   = params->prompt != nullptr ? params->prompt : "";
-    std::string                    ext;
-    if (const transcribe_status st = ext_context(tok, params, ext); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (!ext.empty()) {
-        ctx = ctx.empty() ? ext : ext + " " + ctx;
-    }
     if (!terms.empty() && !ctx.empty()) {
         ctx = " " + ctx;
     }
@@ -641,15 +602,15 @@ transcribe_status encode_language_prefix(const transcribe::Tokenizer & tok,
 
 namespace {  // reopen anon for the rest of the file's helpers.
 
-// Host-side pack [n_mels, T_mel] mel into batched chunks
-// [mel_per_chunk, n_mels, 1, n_chunks]. Chunks shorter than
-// mel_per_chunk are zero-padded.
 void try_dump(const char * name, ggml_tensor * t, const char * stage) {
     if (t != nullptr) {
         transcribe::debug::dump_tensor(name, t, stage);
     }
 }
 
+// Host-side pack [n_mels, T_mel] mel into batched chunks
+// [mel_per_chunk, n_mels, 1, n_chunks]. Chunks shorter than
+// mel_per_chunk are zero-padded.
 void pack_mel_chunks(const float *         mel,  // [n_mels, T_mel]
                      int                   n_mels,
                      int                   n_mel_frames,
@@ -992,7 +953,8 @@ transcribe_status run(transcribe_session *          session,
     }
 
     const int max_new = transcribe::pick_decode_budget(
-        transcribe::predict_transcript_tokens(T_enc, cm->limits.ms_per_audio_token), k_gen_reserve, T_prompt, ceiling);
+        transcribe::predict_transcript_tokens(T_enc, cm->limits.ms_per_audio_token, k_transcript_tokens_per_sec),
+        k_gen_reserve, T_prompt, ceiling);
 
     // KV cache init (grow-to-fit, clamped to the context ceiling). Size to
     // hold prompt + decode budget, rounded up to a power of two (the step
@@ -1877,9 +1839,9 @@ transcribe_status run_batch(transcribe_session *          session,
         }
         return TRANSCRIBE_OK;
     }
-    const int max_new =
-        transcribe::pick_decode_budget(transcribe::predict_transcript_tokens(max_T_enc, cm->limits.ms_per_audio_token),
-                                       k_gen_reserve, max_T_prompt, ceiling);
+    const int max_new = transcribe::pick_decode_budget(
+        transcribe::predict_transcript_tokens(max_T_enc, cm->limits.ms_per_audio_token, k_transcript_tokens_per_sec),
+        k_gen_reserve, max_T_prompt, ceiling);
     int max_n_kv = 1024;
     while (max_n_kv < max_T_prompt + max_new) {
         max_n_kv *= 2;
@@ -2004,19 +1966,10 @@ transcribe_status run_batch(transcribe_session *          session,
 
 }  // namespace
 
-static bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
-    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_QWEN3_ASR_RUN;
-}
-
-static transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
-    const auto * model = static_cast<const QwenAsrModel *>(session->model);
-    std::string  context;
-    return ext_context(model->tok, params, context);
-}
-
 extern const Arch arch = {
     /* .name             = */ "qwen3_asr",
-    /* .load             = */ load,
+    /* .load_header      = */ load_header,
+    /* .load_weights     = */ load_weights,
     /* .init_context     = */ init_context,
     /* .run              = */ run,
     /* .run_batch        = */ run_batch,
@@ -2025,8 +1978,7 @@ extern const Arch arch = {
     /* .stream_feed      = */ nullptr,
     /* .stream_finalize  = */ nullptr,
     /* .stream_reset     = */ nullptr,
-    /* .accepts_ext_kind = */ accepts_ext_kind,
-    /* .run_validate     = */ run_validate,
+    /* .accepts_ext_kind = */ nullptr,
 };
 
 }  // namespace transcribe::qwen3_asr

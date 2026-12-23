@@ -5,8 +5,10 @@ patches:
   patches/ggml/0002-backend-reg-filter.patch
   patches/ggml/0003-metal-mapped-buffer-null.patch
   patches/ggml/0004-cpu-x86-score-os-xsave-check.patch
-  patches/ggml/0005-vulkan-shader-types.patch
-  patches/ggml/0006-vulkan-intel-mmq-tile.patch
+  patches/ggml/0005-vulkan-keep-physical-devices.patch
+  patches/ggml/0006-dev-props-device-uuid.patch
+  patches/ggml/0101-vulkan-shader-types.patch
+  patches/ggml/0102-vulkan-intel-mmq-tile.patch
 
 This directory is generated from the upstream ggml tree at the SHA above, minus
 .github/, with the listed downstream patches applied in order. Do not edit it by

@@ -367,7 +367,10 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
     // conv_pad_mask no longer broadcasts and ggml aborts. Force the
     // batch-aware direct path at B > 1 regardless of backend policy or
     // TRANSCRIBE_CONV_NO_DIRECT_PW (correctness beats the perf override).
-    const bool direct_pw = policy.direct_pw || B > 1;
+    // A 2-D [in, out] kernel (the quantizable layout) has no k axis for
+    // im2col, so it forces the direct path too.
+    const bool direct_pw =
+        policy.direct_pw || B > 1 || ggml_n_dims(b.conv_pw1_w) == 2 || ggml_n_dims(b.conv_pw2_w) == 2;
 
     if (direct_pw) {
         // Pointwise conv 1 as direct mul_mat in [d_model, T, B] layout.
@@ -914,6 +917,20 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     if (flash) {
         if (!split_flash_mask) {
             matrix_bd = ggml_scale(ctx, matrix_bd, scale);
+            // Variable-length batch: a padded query whose band (Regular-local
+            // band padding, dense chunked mask) reaches no real key has every
+            // entry masked, and the F16 cast turns the -1e30 key-pad sentinel
+            // into -inf. This is the one place every such mask meets the F16
+            // cast, so one clamp here covers all of them.
+            // Flash kernels without a zero-rowsum guard (CUDA) emit 0/0 =
+            // NaN for such rows; the NaN reaches real frames through the
+            // conv (NaN * 0 mask) and the next layer's padded keys, so the
+            // whole utterance decodes empty. Clamping to a finite floor keeps
+            // those rows finite (the graph drops them) and is exact for rows
+            // with a real key: exp(-3e4 - max) underflows to 0 like -inf.
+            if (params.attn_pad_mask != nullptr) {
+                matrix_bd = ggml_clamp(ctx, matrix_bd, -30000.0f, INFINITY);
+            }
             matrix_bd = ggml_cast(ctx, matrix_bd, GGML_TYPE_F16);
         }
 
@@ -1139,6 +1156,34 @@ ggml_tensor * name_prefixed(ggml_tensor * t, const char * prefix, const char * s
 
 }  // namespace
 
+// Pre-encode pointwise (1x1, stride 1) Conv2D. im2col only moves the channels
+// first here, and is slow for 1x1 kernels on Metal, so direct_pw does that with
+// a permute instead. Both paths give the same result.
+static ggml_tensor * pre_encode_pointwise(ggml_context *     ctx,
+                                          ggml_tensor *      kernel,
+                                          ggml_tensor *      data,
+                                          const ConvPolicy & policy) {
+    if (!policy.direct_pw) {
+        return policy.pre_encode_f32_pointwise ? conv_2d_f32(ctx, kernel, data, 1, 1, 0, 0, 1, 1) :
+                                                 ggml_conv_2d(ctx, kernel, data, 1, 1, 0, 0, 1, 1);
+    }
+
+    const int64_t W  = data->ne[0];
+    const int64_t H  = data->ne[1];
+    const int64_t IC = data->ne[2];
+    const int64_t N  = data->ne[3];
+    const int64_t OC = kernel->ne[3];
+
+    // Same activation type as the im2col path.
+    const bool      f32_act  = policy.pre_encode_f32_pointwise || kernel->type == GGML_TYPE_BF16;
+    const ggml_type act_type = f32_act ? GGML_TYPE_F32 : GGML_TYPE_F16;
+
+    ggml_tensor * x = ggml_cast(ctx, ggml_permute(ctx, data, 1, 2, 0, 3), act_type);  // [IC, W, H, N]
+    x               = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, x, IC, W * H * N), ggml_reshape_2d(ctx, kernel, IC, OC));
+    x               = ggml_reshape_4d(ctx, x, W, H, N, OC);
+    return ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));  // [W, H, OC, N]
+}
+
 // Pre-encode subsampling stack. Op order matches NeMo's
 // DwStridingSubsampling (conformer.py:206-328):
 //
@@ -1150,7 +1195,8 @@ ggml_tensor * name_prefixed(ggml_tensor * t, const char * prefix, const char * s
 //   linear (out_w, out_b) -> [d_model, T_enc, 1, 1]
 //
 // Each conv's fused bias is an explicit ggml_add (no-op when null). The 2-D
-// depthwise convs (conv2, conv5) honor policy.direct_dw_in_pre_encode.
+// depthwise convs (conv2, conv5) honor policy.direct_dw_in_pre_encode; the
+// pointwise convs (conv3, conv6) honor policy.direct_pw.
 ggml_tensor * build_pre_encode(ggml_context *        ctx,
                                const PreEncodeView & pe,
                                ggml_tensor *         mel_in,
@@ -1268,12 +1314,7 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
     }
 
     // conv3 (pointwise: channels -> channels, k=1 s=1 p=0)
-    x = policy.pre_encode_f32_pointwise ?
-            conv_2d_f32(ctx, pe.conv3_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
-            ggml_conv_2d(ctx, pe.conv3_w, x,
-                         /*s0=*/1, /*s1=*/1,
-                         /*p0=*/0, /*p1=*/0,
-                         /*d0=*/1, /*d1=*/1);
+    x = pre_encode_pointwise(ctx, pe.conv3_w, x, policy);
     x = add_conv_bias(ctx, x, pe.conv3_b);
     x = name_prefixed(x, name_prefix, "conv3");
     x = ggml_relu(ctx, x);
@@ -1303,12 +1344,7 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
         x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s3 : nullptr, "pre_encode.valid_mask.s3");
     }
 
-    x = policy.pre_encode_f32_pointwise ?
-            conv_2d_f32(ctx, pe.conv6_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
-            ggml_conv_2d(ctx, pe.conv6_w, x,
-                         /*s0=*/1, /*s1=*/1,
-                         /*p0=*/0, /*p1=*/0,
-                         /*d0=*/1, /*d1=*/1);
+    x = pre_encode_pointwise(ctx, pe.conv6_w, x, policy);
     x = add_conv_bias(ctx, x, pe.conv6_b);
     x = name_prefixed(x, name_prefix, "conv6");
     x = ggml_relu(ctx, x);

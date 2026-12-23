@@ -1,7 +1,7 @@
 // cli.h - shared declarations for the transcribe-cli example.
 //
 // main.cpp parses arguments, owns process setup (log sink, output file), and
-// routes each model to its role's driver (asr.cpp, diarize.cpp, langid.cpp, vad.cpp). Shared
+// routes each model to its role's driver (asr.cpp, diarize.cpp, langid.cpp, vad.cpp, turn.cpp). Shared
 // helpers live in namespace transcribe_cli next to the WAV loader in
 // examples/common.
 
@@ -85,8 +85,8 @@ struct cli_args {
     // Streaming demo: when > 0, the single-file ASR path feeds the WAV
     // through transcribe_stream_begin/feed/finalize in fixed-size
     // ms-aligned chunks instead of one transcribe_run call. Requires
-    // the loaded model to advertise supports_streaming; the DIARIZE,
-    // LANGID and VAD drivers refuse it. Set by --stream-chunk-ms N.
+    // the loaded model to advertise supports_streaming (DIARIZE: the diarize
+    // stream; LANGID and VAD refuse it). Set by --stream-chunk-ms N.
     int stream_chunk_ms      = 0;
     // Parakeet streaming: pick a right-context (lookahead) setting
     // from the model's training menu. -1 = model default (max
@@ -94,11 +94,12 @@ struct cli_args {
     // nemotron-speech-streaming-en-0.6b settings. Set by
     // --stream-att-right N. Ignored when stream_chunk_ms == 0.
     int stream_att_right     = -1;
-    // Parakeet buffered streaming (parakeet-unified-en-0.6b): override
-    // the (L, C, R) attention context tuple in milliseconds. -1 = use
-    // the model's default (highest-accuracy row of the training menu).
-    // Frame-aligned: the lib rounds each value down to the nearest
-    // post-subsample frame (80ms at 4x subsampling). Ignored when
+    // Parakeet buffered streaming (parakeet-unified-en-0.6b,
+    // nemotron-labs-unified-asr-0.6b): override the (L, C, R) attention
+    // context tuple in milliseconds. -1 = use the model's default
+    // (highest-accuracy row of the training menu). Each value must be an
+    // exact multiple of the 80 ms encoder frame (chunk >= 80 ms); tuples
+    // outside the training menu are accepted. Ignored when
     // stream_chunk_ms == 0 or when the model is not buffered-streaming.
     int stream_buf_left_ms   = -1;
     int stream_buf_chunk_ms  = -1;
@@ -121,9 +122,16 @@ struct cli_args {
     std::vector<std::string> langid_allow;
     int                      langid_top = 0;
 
+    // --diar-preset NAME (sortformer / nemotron3_diar preset); empty = model default.
+    std::string diar_preset;
+
     // VAD role. --vad-threshold overrides transcribe_vad_params::threshold
     // (< 0 = the library default).
     double vad_threshold = -1.0;
+
+    // TURN role. --turn-threshold overrides transcribe_turn_params::threshold
+    // (< 0 = the model's recommended cut-off).
+    double turn_threshold = -1.0;
 };
 
 // -o/--output: write `text` (newline-terminated) to `output` if non-null.
@@ -162,5 +170,12 @@ int run_vad_file(const cli_args &           args,
                  const std::vector<float> & pcm,
                  double                     duration_s,
                  std::ofstream *            output);
+
+// With -o, writes the turn line.
+int run_turn_file(const cli_args &           args,
+                  transcribe_model *         model,
+                  const std::vector<float> & pcm,
+                  double                     duration_s,
+                  std::ofstream *            output);
 
 }  // namespace transcribe_cli

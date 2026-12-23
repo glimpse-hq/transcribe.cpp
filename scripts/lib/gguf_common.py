@@ -208,9 +208,16 @@ def reference_dtype_for(
         return GGMLQuantizationType.F32
     if name in ("frontend.mel_filterbank", "frontend.window"):
         return GGMLQuantizationType.F32
-    # nemotron3_diar: learned AOSC silence embedding, copied verbatim into
-    # the speaker cache's reserved silence slots.
-    if name == "diar.silence_emb":
+    # SAVA: frontend / RoPE tables, Mamba-2 scalars and conv kernel (F32-only
+    # in ggml_ssm_scan / ggml_ssm_conv), speech embed.
+    if name in ("frontend.dft_basis", "rope.freqs") or \
+       name.endswith((".ssm.a", ".ssm.d", ".ssm.conv1d.weight", ".speech_embed.weight")):
+        return GGMLQuantizationType.F32
+    # Smart Turn: classifier LayerNorm scale and the one-row projections.
+    if name in ("head.cls.1.weight", "head.pool.2.weight", "head.cls.6.weight"):
+        return GGMLQuantizationType.F32
+    # Nemotron-3-Diarization learned AOSC silence embedding (1-D, d_model).
+    if name == "diar.sil_emb":
         return GGMLQuantizationType.F32
 
     # Conv bucket (pointwise + depthwise + 2D).

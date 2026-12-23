@@ -186,10 +186,6 @@ public enum SortformerPreset: Sendable {
     case veryHighLatency
     case highLatency
     case lowLatency
-    /// ~0.64 s lookahead (Nemotron-3 Diarization only).
-    case veryLowLatency
-    /// ~0.32 s lookahead (Nemotron-3 Diarization only).
-    case ultraLowLatency
 
     var cValue: transcribe_sortformer_preset {
         switch self {
@@ -197,8 +193,6 @@ public enum SortformerPreset: Sendable {
         case .veryHighLatency: return TRANSCRIBE_SORTFORMER_PRESET_VERY_HIGH_LATENCY
         case .highLatency: return TRANSCRIBE_SORTFORMER_PRESET_HIGH_LATENCY
         case .lowLatency: return TRANSCRIBE_SORTFORMER_PRESET_LOW_LATENCY
-        case .veryLowLatency: return TRANSCRIBE_SORTFORMER_PRESET_VERY_LOW_LATENCY
-        case .ultraLowLatency: return TRANSCRIBE_SORTFORMER_PRESET_ULTRA_LOW_LATENCY
         }
     }
 }
@@ -209,12 +203,42 @@ public struct SortformerDiarizeOptions: Sendable {
     public init(preset: SortformerPreset? = nil) { self.preset = preset }
 }
 
+/// Nemotron-3-Diarization streaming operating point. Latency = chunk +
+/// lookahead: `.veryHighLatency` 30.4 s (the offline point; also
+/// `.default`), `.lowLatency` 1.04 s, `.veryLowLatency` 0.64 s,
+/// `.ultraLowLatency` 0.32 s. Smaller chunks cost more compute.
+public enum Nemotron3DiarPreset: Sendable {
+    case `default`
+    case veryHighLatency
+    case lowLatency
+    case veryLowLatency
+    case ultraLowLatency
+
+    var cValue: transcribe_nemotron3_diar_preset {
+        switch self {
+        case .default: return TRANSCRIBE_NEMOTRON3_DIAR_PRESET_DEFAULT
+        case .veryHighLatency: return TRANSCRIBE_NEMOTRON3_DIAR_PRESET_VERY_HIGH_LATENCY
+        case .lowLatency: return TRANSCRIBE_NEMOTRON3_DIAR_PRESET_LOW_LATENCY
+        case .veryLowLatency: return TRANSCRIBE_NEMOTRON3_DIAR_PRESET_VERY_LOW_LATENCY
+        case .ultraLowLatency: return TRANSCRIBE_NEMOTRON3_DIAR_PRESET_ULTRA_LOW_LATENCY
+        }
+    }
+}
+
+/// Nemotron-3-Diarization options for `DiarizeSession.run`.
+public struct Nemotron3DiarDiarizeOptions: Sendable {
+    public var preset: Nemotron3DiarPreset?
+    public init(preset: Nemotron3DiarPreset? = nil) { self.preset = preset }
+}
+
 public enum DiarizeExtension: Sendable {
     case sortformer(SortformerDiarizeOptions)
+    case nemotron3Diar(Nemotron3DiarDiarizeOptions)
 
     var kind: UInt32 {
         switch self {
         case .sortformer: return TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE
+        case .nemotron3Diar: return TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE
         }
     }
 }
@@ -227,6 +251,11 @@ func withDiarizeExtension<R>(
     case .sortformer(let o):
         var c = transcribe_sortformer_diarize_ext()
         transcribe_sortformer_diarize_ext_init(&c)
+        if let v = o.preset { c.preset = v.cValue }
+        return try withUnsafePointer(to: &c.ext) { try body($0) }
+    case .nemotron3Diar(let o):
+        var c = transcribe_nemotron3_diar_diarize_ext()
+        transcribe_nemotron3_diar_diarize_ext_init(&c)
         if let v = o.preset { c.preset = v.cValue }
         return try withUnsafePointer(to: &c.ext) { try body($0) }
     }

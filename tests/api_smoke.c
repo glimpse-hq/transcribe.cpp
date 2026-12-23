@@ -23,6 +23,7 @@
  */
 
 #include "transcribe.h"
+#include "transcribe/diarize.h"
 #include "transcribe/extensions.h"
 
 #include <limits.h>
@@ -144,6 +145,20 @@ static void test_abi_metadata(void) {
     CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_VAD_RESULT) == _Alignof(struct transcribe_vad_result));
     CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_VAD_SEGMENT) == sizeof(struct transcribe_vad_segment));
     CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_VAD_SEGMENT) == _Alignof(struct transcribe_vad_segment));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_TURN_INFO) == sizeof(struct transcribe_turn_info));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_TURN_INFO) == _Alignof(struct transcribe_turn_info));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_TURN_SESSION_PARAMS) ==
+          sizeof(struct transcribe_turn_session_params));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_TURN_SESSION_PARAMS) ==
+          _Alignof(struct transcribe_turn_session_params));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_TURN_PARAMS) == sizeof(struct transcribe_turn_params));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_TURN_PARAMS) == _Alignof(struct transcribe_turn_params));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_TURN_RESULT) == sizeof(struct transcribe_turn_result));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_TURN_RESULT) == _Alignof(struct transcribe_turn_result));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_DIARIZE_INFO) == sizeof(struct transcribe_diarize_info));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_DIARIZE_INFO) == _Alignof(struct transcribe_diarize_info));
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_DIARIZE_RESULT) == sizeof(struct transcribe_diarize_result));
+    CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_DIARIZE_RESULT) == _Alignof(struct transcribe_diarize_result));
     CHECK(transcribe_abi_struct_size((transcribe_abi_struct) 9999) == 0);
     CHECK(transcribe_abi_struct_align((transcribe_abi_struct) 9999) == 0);
 
@@ -157,6 +172,14 @@ static void test_abi_metadata(void) {
     struct transcribe_capabilities caps;
     transcribe_capabilities_init(&caps);
     CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_CAPABILITIES) == caps.struct_size);
+
+    struct transcribe_diarize_info dinfo;
+    transcribe_diarize_info_init(&dinfo);
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_DIARIZE_INFO) == dinfo.struct_size);
+
+    struct transcribe_diarize_result dres;
+    transcribe_diarize_result_init(&dres);
+    CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_DIARIZE_RESULT) == dres.struct_size);
 }
 
 static void test_backend_devices(void) {
@@ -210,6 +233,63 @@ static void test_backend_devices(void) {
     /* ABI accessors must know the new struct. */
     CHECK(transcribe_abi_struct_size(TRANSCRIBE_ABI_DEVICE_INFO) == sizeof(struct transcribe_device_info));
     CHECK(transcribe_abi_struct_align(TRANSCRIBE_ABI_DEVICE_INFO) == _Alignof(struct transcribe_device_info));
+}
+
+/* device_uuid is NULL or canonical: 36 chars, lower-case hex in 8-4-4-4-12,
+ * never all zeros. */
+static int device_uuid_ok(const char * s) {
+    if (s == NULL) {
+        return 1;
+    }
+    if (strlen(s) != 36) {
+        return 0;
+    }
+    int nonzero = 0;
+    for (int i = 0; i < 36; ++i) {
+        const char c = s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') {
+                return 0;
+            }
+            continue;
+        }
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return 0;
+        }
+        if (c != '0') {
+            nonzero = 1;
+        }
+    }
+    return nonzero;
+}
+
+static void test_device_uuid(void) {
+    CHECK(device_uuid_ok(NULL));
+    CHECK(device_uuid_ok("8680499a-0100-0000-0002-000000000000"));
+    CHECK(!device_uuid_ok(""));
+    CHECK(!device_uuid_ok("00000000-0000-0000-0000-000000000000"));
+    CHECK(!device_uuid_ok("8680499A-0100-0000-0002-000000000000"));
+    CHECK(!device_uuid_ok("8680499a01000000000200000000000000000"));
+    CHECK(!device_uuid_ok("8680499a-0100-0000-0002-00000000000"));
+
+    const int n = transcribe_device_count();
+    for (int i = 0; i < n; ++i) {
+        struct transcribe_device_info dev;
+        transcribe_device_info_init(&dev);
+        CHECK(transcribe_device_get_info(transcribe_device_get(i), &dev) == TRANSCRIBE_OK);
+        CHECK(device_uuid_ok(dev.device_uuid));
+
+        /* A caller built before device_uuid existed declares the shorter
+         * struct: the fill stops at its size. */
+        static const char             sentinel[] = "untouched";
+        struct transcribe_device_info dev_old;
+        transcribe_device_info_init(&dev_old);
+        dev_old.struct_size = offsetof(struct transcribe_device_info, device_uuid);
+        dev_old.device_uuid = sentinel;
+        CHECK(transcribe_device_get_info(transcribe_device_get(i), &dev_old) == TRANSCRIBE_OK);
+        CHECK(dev_old.device_uuid == sentinel);
+        CHECK(dev_old.kind != NULL && strcmp(dev_old.kind, dev.kind) == 0);
+    }
 }
 
 static void test_log_level_values(void) {
@@ -362,11 +442,6 @@ static void test_init_macros(void) {
 
     /* Whisper run extension: kind + size wired by the init function,
      * and the field defaults match the family's shipping recipe. */
-    struct transcribe_qwen3_asr_run_ext qrx;
-    transcribe_qwen3_asr_run_ext_init(&qrx);
-    CHECK(qrx.ext.size == sizeof(qrx));
-    CHECK(qrx.ext.kind == TRANSCRIBE_EXT_KIND_QWEN3_ASR_RUN);
-    CHECK(qrx.context == NULL);
 
     struct transcribe_whisper_run_ext wrx;
     transcribe_whisper_run_ext_init(&wrx);
@@ -842,6 +917,27 @@ static void test_stream_entries_null(void) {
     CHECK(transcribe_stream_get_text(NULL, NULL) == TRANSCRIBE_ERR_INVALID_ARG);
 }
 
+static void test_turn_entries_null(void) {
+    /* NULL session into the TURN entry points: frees and resets are no-ops,
+     * accessors return NULL, the rest INVALID_ARG. */
+    transcribe_turn_session_free(NULL);
+    transcribe_turn_stream_reset(NULL);
+    CHECK(transcribe_turn_probs(NULL) == NULL);
+    CHECK(transcribe_turn_speech_probs(NULL) == NULL);
+    struct transcribe_turn_result r;
+    transcribe_turn_result_init(&r);
+    CHECK(transcribe_turn_get_result(NULL, &r) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(transcribe_turn_stream_flush(NULL) == TRANSCRIBE_ERR_INVALID_ARG);
+
+    float                            pcm[1] = { 0.0f };
+    const float *                    ptr[1] = { pcm };
+    int                              len[1] = { 1 };
+    struct transcribe_turn_session * s[1]   = { NULL };
+    CHECK(transcribe_turn_stream_feed_batch(NULL, ptr, len, 1) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(transcribe_turn_stream_feed_batch(s, NULL, len, 1) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(transcribe_turn_stream_feed_batch(s, ptr, NULL, 1) == TRANSCRIBE_ERR_INVALID_ARG);
+}
+
 /* Input-limits ABI surface (no model needed): the session-limits struct, the
  * get_limits arg validation, and the supplemental truncation flag. The
  * model-dependent behavior (real effective values, INPUT_TOO_LONG / OUTPUT_
@@ -872,6 +968,7 @@ int main(void) {
     test_version();
     test_abi_metadata();
     test_backend_devices();
+    test_device_uuid();
     test_log_level_values();
     test_log_set_null();
     test_init_macros();
@@ -891,6 +988,7 @@ int main(void) {
     test_transcript_style_abi();
     test_stream_accessors_null();
     test_stream_entries_null();
+    test_turn_entries_null();
     test_session_limits_abi();
 
     if (g_failures > 0) {

@@ -122,7 +122,7 @@ model.accepts({ kind: "whisper" }); // does this model take that extension?
 ### Diarization (DIARIZE role)
 
 `model.roles` lists what a model serves (`"asr"`, `"diarize"`, `"langid"`,
-`"vad"`; Sortformer is diarize-only). Calls for a role the model lacks throw
+`"vad"`, `"turn"`; Sortformer is diarize-only). Calls for a role the model lacks throw
 `UnsupportedRole`.
 
 ```ts
@@ -134,8 +134,17 @@ const turns = await diarizer.run(pcm, {
 for (const t of turns) console.log(t.speakerId, t.t0Ms, t.t1Ms);
 ```
 
+When `diarizeInfo.supportsStreaming`, `await diarizer.stream({ family })`
+returns a `DiarizeStream`: each `feed(pcm)` resolves to every turn so far and
+`processedMs` (a turn ending there is still in progress), and `flush()` closes
+the open turns with the same result as `run` (`docs/diarize.md`). Use the
+`low_latency` preset for live use; the default is the model's offline
+operating point.
+
 `run` accepts a `signal`; cancelling throws `Aborted` (with no partial result).
-`diarizer.timings` reports the last run. Diarize runs wait on the same
+Stream `feed` / `flush` take a `signal` too (an abort ends the stream);
+`await using` resets it on scope exit. `diarizer.timings` reports the last run,
+stream begin, feed or flush. Diarize runs wait on the same
 model-wide lock as other compute calls (see below).
 
 ### Language ID (LANGID role)
@@ -182,9 +191,38 @@ const tail = await vad.streamFlush();
 A VAD stream is session state, not a stream lease: VAD calls raise `Busy` only
 while an ASR stream on the same model holds the lease.
 
+### End-of-turn detection (TURN role)
+
+A `"turn"` model (Smart Turn v3.2, SAVA) says whether the speaker has finished
+talking. `run` scores one clip (the audio since the speaker started) and
+returns `p` and `ended` (`p >= threshold`, default `model.turnInfo.threshold`);
+audio longer than `turnInfo.maxAudioMs` is scored on its end.
+
+```ts
+using turn = model.createTurnSession();
+const { p, ended } = await turn.run(pcmSinceSpeechStart);
+```
+
+Models with `turnInfo.frameSamples > 0` (SAVA) also stream: `streamFeed(chunk)`
+returns the turn probabilities of the frames the chunk completes (`probs`, from
+`firstFrame`) and, when `turnInfo.hasSpeech`, the speech probabilities of the
+frames the model judged (`speechProbs`, from `speechFirstFrame`; they may
+trail). `streamFlush()` and `streamReset()` work as for VAD; on a clip model the
+stream calls throw `NotImplementedByModel`. `TurnSession.streamFeedBatch` feeds
+many sessions of one model in one compute, each ending as if fed alone; its
+`signal` cancels (and resets) every listed stream. Like VAD, a turn stream is
+session state, not a stream lease.
+
+```ts
+const [a, b] = await TurnSession.streamFeedBatch([
+  { session: alice, pcm: aliceChunk },
+  { session: bob, pcm: bobChunk },
+]);
+```
+
 ### Resource management
 
-`TranscribeModel`, `Session`, `DiarizeSession`, `LangIdSession`, `VadSession`, and `Stream` all implement
+`TranscribeModel`, `Session`, `DiarizeSession`, `LangIdSession`, `VadSession`, `TurnSession`, and `Stream` all implement
 `Symbol.dispose`, so `using` works (TypeScript 5.2+ / Node 22+):
 
 ```ts
@@ -224,6 +262,10 @@ const cpu = devices.find((device) => device.deviceType === "cpu");
 if (!cpu) throw new Error("CPU device is not registered");
 const exact = await TranscribeModel.load("model.gguf", { device: cpu });
 ```
+
+Device objects are process-local. To find a device again in another process,
+save its `deviceUuid` when it has one (Vulkan, CUDA), else its `deviceId` (the PCI bus
+id), not its index.
 
 `backend` defaults to `"auto"` (best accelerator, else CPU). A missing Vulkan
 loader/driver degrades silently to CPU; an explicit backend that cannot be

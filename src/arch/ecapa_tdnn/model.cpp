@@ -15,15 +15,12 @@
 #include "transcribe-loader.h"
 #include "transcribe-log.h"
 #include "transcribe-meta.h"
-#include "transcribe-path.h"
 #include "weights.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <ios>
 #include <memory>
 #include <string>
 #include <vector>
@@ -122,13 +119,13 @@ transcribe_status stream_weights(const std::string &                path,
                                  const gguf_context *               gguf,
                                  ggml_context *                     ctx_meta,
                                  const load_common::WeightStorage & storage) {
-    std::ifstream fin(path_from_utf8(path), std::ios::binary);
-    if (!fin) {
+    load_common::BinaryFile file;
+    if (!file.open(path)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: failed to reopen %s for tensor data", kTag, path.c_str());
         return TRANSCRIBE_ERR_GGUF;
     }
 
-    const size_t             data_offset = gguf_get_data_offset(gguf);
+    const uint64_t           data_offset = static_cast<uint64_t>(gguf_get_data_offset(gguf));
     const ggml_to_float_t    q8_to_f32   = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
     std::vector<uint8_t>     staging;
     std::vector<float>       f32;
@@ -156,13 +153,15 @@ transcribe_status stream_weights(const std::string &                path,
             return TRANSCRIBE_ERR_GGUF;
         }
 
-        fin.seekg(static_cast<std::streamoff>(data_offset) +
-                  static_cast<std::streamoff>(gguf_get_tensor_offset(gguf, idx)));
+        const uint64_t toffset = static_cast<uint64_t>(gguf_get_tensor_offset(gguf, idx));
+        if (toffset > UINT64_MAX - data_offset) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: seek failed for tensor \"%s\"", kTag, t->name);
+            return TRANSCRIBE_ERR_GGUF;
+        }
         if (staging.size() < nbytes) {
             staging.resize(nbytes);
         }
-        fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes));
-        if (!fin) {
+        if (!file.read_at(data_offset + toffset, staging.data(), nbytes)) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: short read for tensor \"%s\" (%zu bytes)", kTag, t->name, nbytes);
             return TRANSCRIBE_ERR_GGUF;
         }
@@ -240,9 +239,9 @@ transcribe_status build_derived_weights(Model & m) {
 // load
 // ---------------------------------------------------------------------------
 
-transcribe_status load(Loader & loader, const transcribe_model_load_params * params, transcribe_model ** out_model) {
-    const int64_t t_load_start = ggml_time_us();
-
+transcribe_status load_header(Loader &                             loader,
+                              const transcribe_model_load_params * params,
+                              transcribe_model **                  out_model) {
     auto m     = std::make_unique<Model>();
     m->arch    = &arch;
     m->variant = loader.variant().empty() ? k_default_variant : loader.variant();
@@ -250,12 +249,22 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
     if (auto st = read_hparams(loader.gguf(), m->hparams); st != TRANSCRIBE_OK) {
         return st;
     }
-    const HParams & hp = m->hparams;
 
     if (auto st = read_labels(loader.gguf(), m->labels); st != TRANSCRIBE_OK) {
         return st;
     }
     m->hparams.n_labels = static_cast<int32_t>(m->labels.codes.size());
+    m->roles            = TRANSCRIBE_ROLE_LANGID;
+    set_feature(m.get(), TRANSCRIBE_FEATURE_CANCELLATION, true);
+
+    *out_model = m.release();
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status load_weights(Loader & loader, const transcribe_model_load_params * params, transcribe_model * model) {
+    auto * m = static_cast<Model *>(model);
+
+    const HParams & hp = m->hparams;
 
     // ---- front end ------------------------------------------------------
     // The filterbank is ne = [n_freq, n_mels], i.e. mel-major as MelConfig
@@ -333,10 +342,6 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
         return st;
     }
 
-    m->roles = TRANSCRIBE_ROLE_LANGID;
-    set_feature(m.get(), TRANSCRIBE_FEATURE_CANCELLATION, true);
-    m->t_load_us = ggml_time_us() - t_load_start;
-    *out_model   = m.release();
     return TRANSCRIBE_OK;
 }
 
@@ -543,7 +548,8 @@ Model::~Model() {
 
 const Arch arch = {
     /* .name             = */ "ecapa_tdnn",
-    /* .load             = */ load,
+    /* .load_header      = */ load_header,
+    /* .load_weights     = */ load_weights,
     /* .init_context     = */ nullptr,
     /* .run              = */ nullptr,
     /* .run_batch        = */ nullptr,

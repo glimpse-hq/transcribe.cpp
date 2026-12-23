@@ -82,3 +82,63 @@ def test_the_shipped_profile_keeps_the_voxtral_minis_and_drops_the_24b():
     assert profiles.target_admits(records["voxtral-mini-3b-2507"], target)
     assert profiles.target_admits(records["voxtral-mini-4b-realtime-2602"], target)
     assert not profiles.target_admits(records["voxtral-small-24b-2507"], target)
+
+
+OPT_IN = {"machine": "m1", "backends": ["cpu"], "opt_in": True}
+
+
+def test_an_opt_in_target_admits_only_records_that_list_it():
+    plain = record({"Q8_0": GIB})
+    listed = {**plain, "speed_opt_in": ["m1"]}
+    assert not profiles.target_admits(plain, OPT_IN)
+    assert profiles.target_admits(listed, OPT_IN)
+    assert "speed_opt_in" in profiles.admission_reason(plain, OPT_IN)
+    profile = {"speed": {**PROFILE["speed"], "targets": [UNCAPPED, OPT_IN]}}
+    assert {c["machine"] for c in profiles.expected_speed(plain, profile)} == {"m4-max"}
+    assert {c["machine"] for c in profiles.expected_speed(listed, profile)} == {"m4-max", "m1"}
+
+
+def test_the_shipped_m1_stand_in_is_opt_in():
+    _, profile = profiles.load_profile()
+    target = profiles.target_for_machine(profile, "apple-m1")
+    assert target["opt_in"] is True
+    records = profiles.common.load_records()
+    admitted = sorted(name for name, rec in records.items()
+                      if profiles.governs(profile, rec) and profiles.target_admits(rec, target))
+    assert admitted == sorted(name for name, rec in records.items()
+                              if profiles.governs(profile, rec) and "m1" in (rec.get("speed_opt_in") or []))
+
+
+STREAMING_PROFILE = {
+    "speed": {
+        "quants": "all-downloads",
+        "samples": ["jfk-8s"],
+        "streaming_samples": ["jfk-40ms", "jfk-40ms-x8"],
+        "iterations": 1,
+        "warmup": 0,
+        "targets": [UNCAPPED],
+    }
+}
+
+
+def test_streaming_samples_apply_only_to_streaming_models():
+    still = record({"F32": GIB})
+    live = {**record({"F32": GIB}), "capabilities": {"streaming": {"supported": True, "verified": True}}}
+    assert profiles.speed_samples(still, STREAMING_PROFILE) == ["jfk-8s"]
+    assert profiles.speed_samples(live, STREAMING_PROFILE) == ["jfk-8s", "jfk-40ms", "jfk-40ms-x8"]
+    assert "jfk-40ms-x8" in profiles.all_speed_samples(STREAMING_PROFILE, {})
+
+
+def test_turn_records_follow_the_turn_profile_on_the_m1_proxy():
+    records = profiles.common.load_records()
+    for variant in ("smart-turn-v3.2", "sava"):
+        profile_id, profile = profiles.profile_for(records[variant])
+        assert profile_id == "turn-publication-v1"
+        assert profiles.target_for_machine(profile, "apple-m1")["machine"] == "m1"
+        cells = profiles.expected_accuracy(records[variant], profile)
+        assert {cell["quant"] for cell in cells} == {"F32", "F16", "Q8_0"}
+        assert all(cell["threshold"] == 0.5 and cell["language"] == "mul" for cell in cells)
+    smart, sava = (profiles.expected_speed(records[v], profiles.profile_for(records[v])[1])
+                   for v in ("smart-turn-v3.2", "sava"))
+    assert not any("40ms" in cell["sample"] for cell in smart)
+    assert any(cell["sample"] == "jfk-40ms-x8" for cell in sava)

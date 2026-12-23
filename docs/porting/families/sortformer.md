@@ -18,9 +18,8 @@ multitalker interop). Streaming posture: **natively streaming — PASS**; the
 chunk/lookahead contract is the preset menu in "Public API (diarize extension)"
 (default = GGUF-shipped checkpoint cfg; very_high_latency ~30.4 s lookahead
 ... low_latency ~1.04 s), exposed via `transcribe_sortformer_diarize_ext`.
-Push-audio `transcribe_diarize_stream_*` is not implemented for v2.1: the
-DIARIZE_STREAM-slot kind (`SFLV`, `transcribe_sortformer_live_ext`) is
-Nemotron-3 Diarization only, and v2.1 rejects it.
+Push-audio `transcribe_stream_*` entry point is future work (STREAM-slot
+kind reserved by design).
 
 Streaming Sortformer is a **frame-level end-to-end neural speaker diarizer**
 (architecture pattern `encoder-diarizer`, new to this repo). It is NOT a
@@ -45,20 +44,6 @@ dependency of the Parakeet multitalker speaker-attributed ASR path
 - Variants:
   - `diar_streaming_sortformer_4spk-v2.1` — this port (best meeting DER; multitalker's named dependency).
   - `streaming-4spk-v2` — architecturally identical, CC-BY-4.0. Deferred; add by dropping in weights once v2.1 is validated.
-
-### Diarization scope policy
-
-Sortformer is the repo's first diarization-only family. transcribe.cpp
-remains a transcription library; diarization-only models are in scope only
-when they (a) feed a transcription pipeline in-repo (here: the named
-`spk_supervision='diar'` dependency of parakeet multitalker speaker-
-attributed ASR), or (b) reuse an encoder family the repo already maintains
-(here: the NEST FastConformer is parakeet's ConformerEncoder, reused
-verbatim). A diarizer meeting neither clause (e.g. a pyannote
-segmentation+clustering port: new architecture, new dependency surface, no
-in-repo ASR consumer) is out of scope. Standalone diarization output is
-exposed because it falls out of the multitalker dependency for free, via
-the DIARIZE role (`include/transcribe/diarize.h`).
 
 ## Public API (diarize extension)
 
@@ -94,6 +79,11 @@ rejected pre-clear (`DiarizeOps::run_validate`), preserving the previous
 result. Unit test: `tests/sortformer_diarize_unit.cpp`
 (`TRANSCRIBE_SORTFORMER_GGUF`-gated).
 
+Push-audio streaming (`docs/diarize.md`) drives the same chunk loop
+(`diar_stream_advance`) over a mel computed incrementally from the PCM
+(normalize=none makes frames independent); flush applies the end-of-audio
+geometry, so streamed `diar.probs` are byte-identical to a run on CPU and Metal.
+
 ## Quant policy (Stage 7)
 
 Shipped matrix: **F32 (reference) + F16 + Q8_0** only
@@ -109,9 +99,9 @@ clean 16-meeting result cannot certify a k tier; the tiers also save
 little disk (139 -> 92 MB) and are slower than Q8_0 on CPU. Full
 evidence: `reports/diar/diar_streaming_sortformer_4spk-v2.1.ami-ihm-test-fa.summary.md`.
 
-The push-audio entry point (`transcribe_stream_begin/feed`, live
-diarization) is a separate STREAM-slot kind taking the same preset enum
-(`SFLV`); only `nemotron3_diar` implements it. The multitalker interop path (raw T x 4 supervision into parakeet's
+A future push-audio entry point (`transcribe_stream_begin/feed`, live
+diarization) registers a separate STREAM-slot kind taking the same preset
+enum; the multitalker interop path (raw T x 4 supervision into parakeet's
 layer-0 speaker kernel) is internal C++ and does not round-trip through
 this surface.
 
@@ -156,6 +146,8 @@ Validation:
 # Tensor parity (offline enc.* + diar.preds_offline + streaming diar.probs):
 uv run scripts/validate.py all --family sortformer --backend cpu     # 6/6 green (single-chunk diar.probs)
 VALIDATE_SORTFORMER_PRESET=small uv run scripts/validate.py all --family sortformer  # multi-chunk FIFO+compress diagnostic
+# Stream stage: gate the diar.probs of a stream fed in 173 ms pieces.
+VALIDATE_SORTFORMER_PRESET=low_latency VALIDATE_SORTFORMER_STREAM_CHUNK_MS=173 uv run scripts/validate.py all --family sortformer
 
 # Acceptance (DER + JER, official protocol: forced-alignment RTTMs + dihard3 PP).
 uv run scripts/diar/ingest_ami.py --config ihm --split test               # audio + manual RTTMs

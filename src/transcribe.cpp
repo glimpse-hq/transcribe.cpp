@@ -34,6 +34,7 @@
 #include "transcribe-path.h"
 #include "transcribe/diarize.h"
 #include "transcribe/langid.h"
+#include "transcribe/turn.h"
 #include "transcribe/vad.h"
 
 #if defined(TRANSCRIBE_GGML_BACKEND_DL) && defined(_WIN32)
@@ -60,6 +61,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -206,8 +208,16 @@ extern "C" size_t transcribe_abi_struct_size(transcribe_abi_struct which) {
             return sizeof(struct transcribe_vad_result);
         case TRANSCRIBE_ABI_VAD_SEGMENT:
             return sizeof(struct transcribe_vad_segment);
-        case TRANSCRIBE_ABI_DIARIZE_STREAM_PARAMS:
-            return sizeof(struct transcribe_diarize_stream_params);
+        case TRANSCRIBE_ABI_TURN_INFO:
+            return sizeof(struct transcribe_turn_info);
+        case TRANSCRIBE_ABI_TURN_SESSION_PARAMS:
+            return sizeof(struct transcribe_turn_session_params);
+        case TRANSCRIBE_ABI_TURN_PARAMS:
+            return sizeof(struct transcribe_turn_params);
+        case TRANSCRIBE_ABI_TURN_RESULT:
+            return sizeof(struct transcribe_turn_result);
+        case TRANSCRIBE_ABI_DIARIZE_RESULT:
+            return sizeof(struct transcribe_diarize_result);
     }
     return 0;  // unknown id: "cannot verify", never a real size
 }
@@ -272,8 +282,16 @@ extern "C" size_t transcribe_abi_struct_align(transcribe_abi_struct which) {
             return alignof(struct transcribe_vad_result);
         case TRANSCRIBE_ABI_VAD_SEGMENT:
             return alignof(struct transcribe_vad_segment);
-        case TRANSCRIBE_ABI_DIARIZE_STREAM_PARAMS:
-            return alignof(struct transcribe_diarize_stream_params);
+        case TRANSCRIBE_ABI_TURN_INFO:
+            return alignof(struct transcribe_turn_info);
+        case TRANSCRIBE_ABI_TURN_SESSION_PARAMS:
+            return alignof(struct transcribe_turn_session_params);
+        case TRANSCRIBE_ABI_TURN_PARAMS:
+            return alignof(struct transcribe_turn_params);
+        case TRANSCRIBE_ABI_TURN_RESULT:
+            return alignof(struct transcribe_turn_result);
+        case TRANSCRIBE_ABI_DIARIZE_RESULT:
+            return alignof(struct transcribe_diarize_result);
     }
     return 0;
 }
@@ -536,8 +554,8 @@ using transcribe::copy_out_prefix;
 
 // ggml's MSVC timer (ggml_time_us/ms in ggml.c) divides QueryPerformanceCounter
 // by a global frequency that ggml_time_init() fills in from
-// QueryPerformanceFrequency. ggml_init() calls it on first use, but every
-// family times its own load (`ggml_time_us()` at the top of <family>_load)
+// QueryPerformanceFrequency. ggml_init() calls it on first use, but the
+// loader times each load (`ggml_time_us()` at the top of load_phases)
 // BEFORE any ggml context exists — so on Windows/MSVC the divisor is still 0
 // and model load faults with STATUS_INTEGER_DIVIDE_BY_ZERO (0xC0000094). POSIX
 // ggml_time_* read clock_gettime directly (no divisor) so the missing init is
@@ -932,6 +950,7 @@ void fill_device_info(ggml_backend_dev_t dev, uint64_t caller_size, struct trans
     staged.memory_total = props.memory_total;
     staged.memory_free  = props.memory_free;
     staged.device_type  = to_device_type(props.type);
+    staged.device_uuid  = props.device_uuid;
     copy_out_prefix(out, &staged, caller_size, sizeof(staged));
 }
 
@@ -1021,6 +1040,32 @@ static bool transcribe_backend_available_impl(int raw) {
 
 // Lifecycle
 
+// Header phase, then the weights phase unless metadata_only.
+template <typename Header, typename Weights>
+static transcribe_status load_phases(const struct transcribe_model_load_params * params,
+                                     Header                                      header,
+                                     Weights                                     weights,
+                                     struct transcribe_model **                  out_model) {
+    const int64_t                     t_load_start = ggml_time_us();
+    transcribe_model *                raw          = nullptr;
+    transcribe_status                 st           = header(&raw);
+    std::unique_ptr<transcribe_model> model(raw);
+    if (st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (model == nullptr) {
+        return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+    }
+    if (params->metadata_only) {
+        model->metadata_only = true;
+    } else if (st = weights(model.get()); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    model->t_load_us = ggml_time_us() - t_load_start;
+    *out_model       = model.release();
+    return TRANSCRIBE_OK;
+}
+
 static transcribe_status transcribe_model_load_file_impl(const char *                                path,
                                                          const struct transcribe_model_load_params * params,
                                                          struct transcribe_model **                  out_model) {
@@ -1049,16 +1094,16 @@ static transcribe_status transcribe_model_load_file_impl(const char *           
     // Full-size view for the family loaders: defaults first, then only the
     // prefix the caller's struct_size covers, so every trailing field is
     // readable (no_mmap reads false for a caller built before it existed).
-    // The bool is re-derived from its raw byte: a C caller can store any
+    // The bools are re-derived from their raw bytes: a C caller can store any
     // value there, and loading a non-0/1 byte as bool is UB.
     struct transcribe_model_load_params params_view;
     transcribe_model_load_params_init(&params_view);
     std::memcpy(&params_view, params,
                 static_cast<size_t>(std::min<uint64_t>(params->struct_size, sizeof(params_view))));
-    {
-        unsigned char no_mmap_raw = 0;
-        std::memcpy(&no_mmap_raw, &params_view.no_mmap, sizeof(no_mmap_raw));
-        params_view.no_mmap = no_mmap_raw != 0;
+    for (bool * flag : { &params_view.no_mmap, &params_view.metadata_only }) {
+        unsigned char raw = 0;
+        std::memcpy(&raw, flag, sizeof(raw));
+        *flag = raw != 0;
     }
     params = &params_view;
 
@@ -1119,8 +1164,15 @@ static transcribe_status transcribe_model_load_file_impl(const char *           
     }
 
     if (magic == 0x67676d6cu) {
-        return silero_bin ? transcribe::silero_vad::load_from_bin(path, params, out_model) :
-                            transcribe::whisper::load_from_bin(path, params, out_model);
+        auto header = [&](transcribe_model ** out) {
+            return silero_bin ? transcribe::silero_vad::load_from_bin_header(path, out) :
+                                transcribe::whisper::load_from_bin_header(path, out);
+        };
+        auto weights = [&](transcribe_model * model) {
+            return silero_bin ? transcribe::silero_vad::load_from_bin_weights(params, model) :
+                                transcribe::whisper::load_from_bin_weights(params, model);
+        };
+        return load_phases(params, header, weights, out_model);
     }
 
     // Header-only GGUF inspection. The Loader is stack-allocated; if
@@ -1141,17 +1193,19 @@ static transcribe_status transcribe_model_load_file_impl(const char *           
     // A registered family with no load entry point yet is treated as
     // not-implemented at the central dispatch level so a half-wired
     // handler does not crash.
-    if (arch->load == nullptr) {
+    if (arch->load_header == nullptr || arch->load_weights == nullptr) {
         return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
     }
 
     // Hand off. The handler may take ownership of the gguf_context via
     // loader.release_gguf(); if it doesn't, the Loader destructor frees
     // it normally on stack unwinding.
-    const transcribe_status st = arch->load(loader, params, out_model);
+    const transcribe_status st = load_phases(
+        params, [&](transcribe_model ** out) { return arch->load_header(loader, params, out); },
+        [&](transcribe_model * model) { return arch->load_weights(loader, params, model); }, out_model);
 
     // Copy the string-metadata map onto the model once, centrally. The
-    // loader read it during open() and outlives arch->load(), so we set it
+    // loader read it during open() and outlives the load hooks, so we set it
     // here instead of in every per-family handler. `variant` is owned by the
     // family (it may default it when stt.variant was absent) and stays on its
     // own accessor; this map is the generic general.* / display surface.

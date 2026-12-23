@@ -101,6 +101,13 @@ for turn in diarize.run(&pcm, &DiarizeOptions::default())? {
 # Ok::<(), transcribe_cpp::Error>(())
 ```
 
+When `diarize_info()?.supports_streaming`, `DiarizeSession::stream` takes live
+audio in pieces of any size: each `feed` returns every turn so far and
+`processed_ms` (a turn ending there is still in progress), and `flush` closes
+the open turns with the same result as `run` (`docs/diarize.md`; example
+`diarize-stream`). Pass the low-latency preset for live use; the default is
+the model's offline operating point.
+
 ### Language ID
 
 A model whose `roles()` contain `Role::LangId` (VoxLingua107 ECAPA-TDNN)
@@ -144,6 +151,35 @@ vad.stream_flush()?;
 # Ok::<(), transcribe_cpp::Error>(())
 ```
 
+### End-of-turn detection
+
+A model whose `roles()` contain `Role::Turn` (Smart Turn v3.2, SAVA) opens a
+`TurnSession`. `run` scores a clip (the audio of the current turn): `p` is the
+probability that the speaker has finished, `ended` is `p >= threshold`
+(`TurnOptions::threshold`, default -1 = the model's `turn_info()?.threshold`).
+Models that can stream (`turn_info()?.frame_samples > 0`, e.g. SAVA) also
+accept `stream_feed` / `stream_flush`, which return per-frame turn
+probabilities from `first_frame` and, when `has_speech`, speech probabilities
+from `speech_first_frame`; a clip model returns `Error::NotImplemented`.
+`TurnSession::stream_feed_batch` feeds many sessions of one model in one
+compute.
+
+```rust
+use transcribe_cpp::{Model, TurnOptions, TurnSession};
+let model = Model::load("sava-F32.gguf")?;
+let mut turn = model.turn_session()?;
+let r = turn.run(&pcm, &TurnOptions::default())?;
+println!("p = {} ended = {}", r.p, r.ended);
+for chunk in pcm.chunks(320) {
+    let r = turn.stream_feed(chunk)?;
+    println!("frames {}.. {:?}", r.first_frame, r.probs);
+}
+// Many users on one model: one compute per tick.
+let (mut a, mut b) = (model.turn_session()?, model.turn_session()?);
+let results = TurnSession::stream_feed_batch([(&mut a, &pcm[..320]), (&mut b, &pcm[..320])])?;
+# Ok::<(), transcribe_cpp::Error>(())
+```
+
 Runnable examples:
 
 ```sh
@@ -178,9 +214,10 @@ README if you need runtime-loaded backend modules or custom
 `devices()` returns process-local `Device` handles. Leave
 `ModelOptions::device` as `None` for the backend's automatic policy, or pass
 `Some(device)` to select that exact primary device with no fallback. Handles
-are not stable across processes; persist `device_id` when it is `Some`,
-otherwise `kind` + `name` + `description` (e.g. Metal), and later re-find the
-device in `devices()` after backend initialization. In dynamic-backend builds,
+are not stable across processes; persist `device_uuid` when it is `Some`
+(Vulkan, CUDA), else `device_id` when it is `Some`, otherwise `kind` +
+`name` + `description` (e.g. Metal), and later re-find the device in
+`devices()` after backend initialization. In dynamic-backend builds,
 finish `init_backends()` or `init_backends_default()` before any thread
 enumerates devices, queries backend availability, or loads a model; native
 registry mutation is a startup-only operation and must not race those calls.
@@ -267,6 +304,22 @@ fn main() {
     }
 }
 ```
+
+## The types without the engine (`transcribe-cpp-types`)
+
+The plain-data types (options, results, enums, `ErrorKind` / `ErrorReport`,
+family extensions, the VAD / LangID / diarization / turn results) live in
+[`transcribe-cpp-types`](https://crates.io/crates/transcribe-cpp-types), a
+pure-Rust crate with no native dependency and no build script. This crate
+re-exports every one of them at its usual path (`transcribe_cpp::RunOptions`
+is `transcribe_cpp_types::RunOptions`), and its `serde` feature turns on
+`transcribe-cpp-types/serde`.
+
+A program that only needs to name those types, such as a supervisor that
+talks to transcribe.cpp worker processes over IPC, can depend on
+`transcribe-cpp-types` alone and keep `transcribe-cpp-sys`, CMake and ggml out
+of its build. Use the same version as the workers' `transcribe-cpp`; the crates
+are released in lockstep.
 
 ## Threading
 

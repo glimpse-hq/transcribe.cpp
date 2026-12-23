@@ -59,6 +59,8 @@ def fake(monkeypatch):
                         lambda h: frees.append(("langid", h.value)))
     monkeypatch.setattr(t._lib, "transcribe_vad_session_free",
                         lambda h: frees.append(("vad", h.value)))
+    monkeypatch.setattr(t._lib, "transcribe_turn_session_free",
+                        lambda h: frees.append(("turn", h.value)))
     resets: list = []  # session handles transcribe_stream_reset was given
     monkeypatch.setattr(t._lib, "transcribe_stream_reset",
                         lambda h: resets.append(h.value))
@@ -189,6 +191,7 @@ def test_every_compute_site_holds_the_lock(fake, monkeypatch):
     d = fake.session(m, cls=t.DiarizeSession)
     lid = fake.session(m, cls=t.LangIdSession)
     vad = fake.session(m, cls=t.VadSession)
+    turn, turn2 = (fake.session(m, cls=t.TurnSession) for _ in range(2))
     seen: list = []
 
     def holds(name, ret=0):
@@ -202,10 +205,16 @@ def test_every_compute_site_holds_the_lock(fake, monkeypatch):
                  "transcribe_stream_begin", "transcribe_stream_feed",
                  "transcribe_stream_finalize", "transcribe_stream_reset",
                  "transcribe_batch_status", "transcribe_diarize_run",
-                 "transcribe_diarize_n_segments", "transcribe_langid_run",
+                 "transcribe_diarize_n_segments", "transcribe_diarize_stream_begin",
+                 "transcribe_diarize_stream_feed", "transcribe_diarize_stream_flush",
+                 "transcribe_diarize_stream_reset", "transcribe_diarize_get_result",
+                 "transcribe_langid_run",
                  "transcribe_langid_get_result", "transcribe_vad_run",
                  "transcribe_vad_stream_feed", "transcribe_vad_stream_flush",
-                 "transcribe_vad_stream_reset", "transcribe_vad_get_segment"):
+                 "transcribe_vad_stream_reset", "transcribe_vad_get_segment",
+                 "transcribe_turn_run", "transcribe_turn_stream_feed",
+                 "transcribe_turn_stream_feed_batch", "transcribe_turn_stream_flush",
+                 "transcribe_turn_stream_reset"):
         monkeypatch.setattr(t._lib, name, holds(name))
     vad_probs = (ctypes.c_float * 2)(0.25, 0.75)
 
@@ -217,6 +226,15 @@ def test_every_compute_site_holds_the_lock(fake, monkeypatch):
     monkeypatch.setattr(t._lib, "transcribe_vad_get_result", vad_result)
     monkeypatch.setattr(t._lib, "transcribe_vad_probs",
                         holds("transcribe_vad_probs", ret=vad_probs))
+
+    def turn_result(h, out):
+        holds("transcribe_turn_get_result")()
+        out._obj.n_probs, out._obj.n_speech_probs = 2, 2
+        return 0
+
+    monkeypatch.setattr(t._lib, "transcribe_turn_get_result", turn_result)
+    for name in ("transcribe_turn_probs", "transcribe_turn_speech_probs"):
+        monkeypatch.setattr(t._lib, name, holds(name, ret=vad_probs))
     monkeypatch.setattr(t._lib, "transcribe_batch_n_results",
                         holds("transcribe_batch_n_results", ret=1))
     real_materialize = t.Session._materialize
@@ -234,11 +252,21 @@ def test_every_compute_site_holds_the_lock(fake, monkeypatch):
     stream.finalize()
     stream.reset()
     assert d.run(PCM) == []
+    dstream = d.stream()
+    assert dstream.feed(PCM) == t.DiarizeUpdate(segments=(), processed_ms=0)
+    assert dstream.flush().segments == ()
+    dstream.reset()
     assert lid.run(PCM).candidates == ()
     assert vad.run(PCM).probs == (0.25, 0.75)
     assert vad.stream_feed(PCM).probs == (0.25, 0.75)
     assert vad.stream_flush().probs == (0.25, 0.75)
     vad.stream_reset()
+    assert turn.run(PCM).probs == (0.25, 0.75)
+    assert turn.stream_feed(PCM).speech_probs == (0.25, 0.75)
+    assert turn.stream_flush().probs == (0.25, 0.75)
+    assert [r.probs for r in t.TurnSession.stream_feed_batch(
+        [(turn, PCM), (turn2, PCM)])] == [(0.25, 0.75)] * 2
+    turn.stream_reset()
 
     names = [n for n, _ in seen]
     for site in ("transcribe_run", "transcribe_run_batch",
@@ -246,11 +274,18 @@ def test_every_compute_site_holds_the_lock(fake, monkeypatch):
                  "transcribe_stream_begin", "transcribe_stream_feed",
                  "transcribe_stream_finalize", "transcribe_stream_reset",
                  "transcribe_diarize_run", "transcribe_diarize_n_segments",
+                 "transcribe_diarize_stream_begin", "transcribe_diarize_stream_feed",
+                 "transcribe_diarize_stream_flush", "transcribe_diarize_stream_reset",
+                 "transcribe_diarize_get_result",
                  "transcribe_langid_run", "transcribe_langid_get_result",
                  "transcribe_vad_run", "transcribe_vad_stream_feed",
                  "transcribe_vad_stream_flush", "transcribe_vad_stream_reset",
                  "transcribe_vad_get_result", "transcribe_vad_probs",
-                 "transcribe_vad_get_segment", "copy-out"):
+                 "transcribe_vad_get_segment", "transcribe_turn_run",
+                 "transcribe_turn_stream_feed", "transcribe_turn_stream_feed_batch",
+                 "transcribe_turn_stream_flush", "transcribe_turn_stream_reset",
+                 "transcribe_turn_get_result", "transcribe_turn_probs",
+                 "transcribe_turn_speech_probs", "copy-out"):
         assert site in names, f"{site} never reached"
     assert all(ok for _, ok in seen), [n for n, ok in seen if not ok]
     assert not m._compute_lock.locked()
@@ -601,6 +636,87 @@ def test_diarize_run_busy_while_stream_active(fake, native, monkeypatch):
     assert d.run(PCM) == [] and calls == ["run"]
 
 
+def test_diarize_stream_busy_while_stream_active(fake, native, monkeypatch):
+    # Under an ASR lease begin / feed / flush raise Busy, reset never does.
+    m = fake.model()
+    s, d = fake.session(m), fake.session(m, cls=t.DiarizeSession)
+    calls: list = []
+    for name in ("begin", "feed", "flush", "reset"):
+        monkeypatch.setattr(t._lib, f"transcribe_diarize_stream_{name}",
+                            lambda *a, name=name: calls.append(name) or 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_get_result", lambda h, out: 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_n_segments", lambda h: 0)
+    dstream = d.stream()
+    stream = s.stream()
+    for call, args, what in ((d.stream, (), "stream"), (dstream.feed, (PCM,), "feed"),
+                             (dstream.flush, (), "flush")):
+        with pytest.raises(t.Busy) as ei:
+            call(*args)
+        assert str(ei.value) == ("a stream is active on this model; finish or "
+                                 f"drop it before diarize {what}()")
+    assert calls == ["begin"] and not m._compute_lock.locked()
+    dstream.reset()  # never Busy
+    assert calls == ["begin", "reset"]
+    stream.finalize()
+    dstream.feed(PCM)
+    dstream.flush()
+    assert calls == ["begin", "reset", "feed", "flush"]
+
+
+def test_diarize_stream_not_implemented(fake, monkeypatch):
+    # A model without stream hooks: the library returns NOT_IMPLEMENTED.
+    m = fake.model()
+    d = fake.session(m, cls=t.DiarizeSession)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_stream_begin",
+                        lambda *a: _generated.TRANSCRIBE_ERR_NOT_IMPLEMENTED)
+    with pytest.raises(t.NotImplementedByModel):
+        d.stream()
+
+
+def test_diarize_rejected_run_keeps_the_stream(fake, monkeypatch):
+    # A run rejected at validation keeps the stream object; one past it ends it.
+    m = fake.model()
+    d = fake.session(m, cls=t.DiarizeSession)
+    status = {"run": _generated.TRANSCRIBE_ERR_INVALID_ARG}
+    for name in ("stream_begin", "stream_feed", "stream_reset"):
+        monkeypatch.setattr(t._lib, f"transcribe_diarize_{name}", lambda *a: 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_run", lambda *a: status["run"])
+    monkeypatch.setattr(t._lib, "transcribe_diarize_get_result", lambda h, out: 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_n_segments", lambda h: 0)
+    stream = d.stream()
+    with pytest.raises(t.InvalidArgument):
+        d.run(PCM)
+    stream.feed(PCM)  # still live
+    status["run"] = _generated.TRANSCRIBE_ERR_ABORTED
+    with pytest.raises(t.Aborted):
+        d.run(PCM)
+    with pytest.raises(t.InvalidArgument, match="ended"):
+        stream.feed(PCM)
+
+
+def test_diarize_stale_stream_rejected(fake, monkeypatch):
+    # A newer stream or run ends an older stream object without native calls.
+    m = fake.model()
+    d = fake.session(m, cls=t.DiarizeSession)
+    calls: list = []
+    for name in ("stream_begin", "stream_feed", "stream_flush", "stream_reset", "run"):
+        monkeypatch.setattr(t._lib, f"transcribe_diarize_{name}",
+                            lambda *a, name=name: calls.append(name) or 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_get_result", lambda h, out: 0)
+    monkeypatch.setattr(t._lib, "transcribe_diarize_n_segments", lambda h: 0)
+    old = d.stream()
+    new = d.stream()
+    for call, args in ((old.feed, (PCM,)), (old.flush, ())):
+        with pytest.raises(t.InvalidArgument, match="ended"):
+            call(*args)
+    old.reset()
+    new.feed(PCM)
+    d.run(PCM)
+    with pytest.raises(t.InvalidArgument, match="ended"):
+        new.feed(PCM)
+    assert calls == ["stream_begin", "stream_begin", "stream_feed", "run"]
+
+
 # --- LangIdSession --------------------------------------------------------------
 
 LANGID_BUSY = ("a stream is active on this model; "
@@ -669,3 +785,110 @@ def test_vad_busy_while_stream_active(fake, native, monkeypatch):
     vad.stream_feed(PCM)
     vad.stream_flush()
     assert calls == ["stream_reset", "run", "stream_feed", "stream_flush"]
+
+
+# --- TurnSession ----------------------------------------------------------------
+
+
+def test_turn_busy_while_stream_active(fake, native, monkeypatch):
+    m = fake.model()
+    s = fake.session(m)
+    turn, turn2 = (fake.session(m, cls=t.TurnSession) for _ in range(2))
+    calls: list = []
+    for name in ("run", "stream_feed", "stream_feed_batch", "stream_flush",
+                 "stream_reset"):
+        monkeypatch.setattr(t._lib, f"transcribe_turn_{name}",
+                            lambda *a, name=name: calls.append(name) or 0)
+    monkeypatch.setattr(t._lib, "transcribe_turn_get_result", lambda h, out: 0)
+    batch = t.TurnSession.stream_feed_batch
+    stream = s.stream()
+    for call, name, args in ((turn.run, "run", (PCM,)),
+                             (turn.stream_feed, "stream_feed", (PCM,)),
+                             (turn.stream_flush, "stream_flush", ()),
+                             (batch, "stream_feed_batch", ([(turn, PCM), (turn2, PCM)],))):
+        with pytest.raises(t.Busy) as ei:
+            call(*args)
+        assert str(ei.value) == ("a stream is active on this model; finish or "
+                                 f"drop it before turn {name}()")
+    assert calls == [] and not m._compute_lock.locked()
+    turn.stream_reset()  # never Busy
+    assert calls == ["stream_reset"]
+    stream.finalize()
+    turn.run(PCM)
+    turn.stream_feed(PCM)
+    turn.stream_flush()
+    batch([(turn, PCM), (turn2, PCM)])
+    assert calls == ["stream_reset", "run", "stream_feed", "stream_flush",
+                     "stream_feed_batch"]
+
+
+def test_turn_batch_is_one_locked_call(fake, monkeypatch):
+    # One native call for every session, under the lock, with every session
+    # handle and a live PCM buffer per entry; every cancel flag is cleared
+    # before the lock wait, and a cancel while queued is kept.
+    m = fake.model()
+    a, b = (fake.session(m, cls=t.TurnSession) for _ in range(2))
+    gate = _Gate()
+    seen: list = []
+
+    def batch(sessions, pcm, n_samples, n):
+        seen.append(([sessions[i] for i in range(n)],
+                     [pcm[i][0] for i in range(n)],
+                     [n_samples[i] for i in range(n)],
+                     m._compute_lock.locked(), a._cancel.is_set(),
+                     b._cancel.is_set()))
+        return 0
+
+    monkeypatch.setattr(t._lib, "transcribe_turn_stream_feed_batch", batch)
+    monkeypatch.setattr(t._lib, "transcribe_turn_get_result", lambda h, out: 0)
+    monkeypatch.setattr(t._lib, "transcribe_turn_run", gate)
+    a.cancel()
+    b.cancel()
+    try:
+        first, _ = _in_thread(a.run, PCM)
+        assert gate.entered.wait(TIMEOUT)
+        spy = _LockSpy(m)
+        queued, box = _in_thread(t.TurnSession.stream_feed_batch,
+                                 [(a, [0.5] * 3), (b, [])])
+        assert spy.waiting.wait(TIMEOUT)
+        b.cancel()
+    finally:
+        gate.release.set()
+    _join(first, "turn run")
+    _join(queued, "queued batch")
+    assert len(box["value"]) == 2, box
+    handles, firsts, counts, locked, a_flag, b_flag = seen[0]
+    assert handles == [a._handle.value, b._handle.value]
+    assert firsts[0] == 0.5 and counts == [3, 0]
+    assert locked and not a_flag and b_flag
+
+
+def test_turn_batch_rejects_before_native(fake, monkeypatch):
+    m, m2 = fake.model(), fake.model()
+    a, b = (fake.session(m, cls=t.TurnSession) for _ in range(2))
+    other = fake.session(m2, cls=t.TurnSession)
+    calls: list = []
+    monkeypatch.setattr(t._lib, "transcribe_turn_stream_feed_batch",
+                        lambda *args: calls.append(args) or 0)
+    batch = t.TurnSession.stream_feed_batch
+    for feeds in ([], [(a, PCM), (other, PCM)],
+                  [(a, PCM), (object(), PCM)], [a], [(a, PCM), (b, [0.0] * 0, 1)]):
+        with pytest.raises(t.InvalidArgument):
+            batch(feeds)
+    assert calls == [] and not m._compute_lock.locked()
+
+
+def test_turn_batch_session_closed_while_queued(fake, monkeypatch):
+    m = fake.model()
+    a, b = (fake.session(m, cls=t.TurnSession) for _ in range(2))
+    calls: list = []
+    monkeypatch.setattr(t._lib, "transcribe_turn_stream_feed_batch",
+                        lambda *args: calls.append(args) or 0)
+    with m._compute_lock:
+        spy = _LockSpy(m)
+        th, box = _in_thread(t.TurnSession.stream_feed_batch, [(a, PCM), (b, PCM)])
+        assert spy.waiting.wait(TIMEOUT)
+        b.close()  # never waits for the lock
+    _join(th, "queued batch")
+    assert type(box.get("error")) is t.TranscribeError, box
+    assert "session is closed" in str(box["error"]) and calls == []

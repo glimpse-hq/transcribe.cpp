@@ -152,8 +152,8 @@
  * exactly and refuses to load a native provider that does not match.
  */
 #define TRANSCRIBE_VERSION_MAJOR 0
-#define TRANSCRIBE_VERSION_MINOR 4
-#define TRANSCRIBE_VERSION_PATCH 2
+#define TRANSCRIBE_VERSION_MINOR 6
+#define TRANSCRIBE_VERSION_PATCH 0
 
 #define TRANSCRIBE_VERSION_STRINGIZE_(x) #x
 #define TRANSCRIBE_VERSION_STRINGIZE(x)  TRANSCRIBE_VERSION_STRINGIZE_(x)
@@ -406,7 +406,13 @@ typedef enum {
     TRANSCRIBE_ABI_VAD_PARAMS             = 26,
     TRANSCRIBE_ABI_VAD_RESULT             = 27,
     TRANSCRIBE_ABI_VAD_SEGMENT            = 28,
-    TRANSCRIBE_ABI_DIARIZE_STREAM_PARAMS  = 29,
+    /* include/transcribe/turn.h */
+    TRANSCRIBE_ABI_TURN_INFO              = 29,
+    TRANSCRIBE_ABI_TURN_SESSION_PARAMS    = 30,
+    TRANSCRIBE_ABI_TURN_PARAMS            = 31,
+    TRANSCRIBE_ABI_TURN_RESULT            = 32,
+    /* include/transcribe/diarize.h */
+    TRANSCRIBE_ABI_DIARIZE_RESULT         = 33,
 } transcribe_abi_struct;
 
 /* sizeof / alignof of the selected public struct, or 0 for an unknown id.
@@ -718,13 +724,11 @@ TRANSCRIBE_API transcribe_status transcribe_ext_check(const struct transcribe_ex
  */
 typedef enum {
     /* transcribe_run_params::family */
-    TRANSCRIBE_EXT_SLOT_RUN            = 0,
+    TRANSCRIBE_EXT_SLOT_RUN         = 0,
     /* transcribe_stream_params::family */
-    TRANSCRIBE_EXT_SLOT_STREAM         = 1,
+    TRANSCRIBE_EXT_SLOT_STREAM      = 1,
     /* transcribe_diarize_params::family (include/transcribe/diarize.h) */
-    TRANSCRIBE_EXT_SLOT_DIARIZE_RUN    = 2,
-    /* transcribe_diarize_stream_params::family (include/transcribe/diarize.h) */
-    TRANSCRIBE_EXT_SLOT_DIARIZE_STREAM = 3,
+    TRANSCRIBE_EXT_SLOT_DIARIZE_RUN = 2,
 } transcribe_ext_slot;
 
 /*
@@ -925,7 +929,8 @@ TRANSCRIBE_API uint32_t transcribe_allowed_backends(void);
  * Opaque process-local compute-device handle. Handles are owned by the
  * runtime, remain valid for the life of the process, and must not be freed.
  * They may be compared for equality but are not persistent identifiers; use
- * transcribe_device_get_info() and its device_id field for persistence.
+ * transcribe_device_get_info() and its device_uuid / device_id fields for
+ * persistence.
  */
 struct transcribe_device;
 typedef struct transcribe_device * transcribe_device_t;
@@ -967,9 +972,9 @@ typedef enum {
 /*
  * One registered compute device.
  *
- * name / description / kind / device_id are borrowed pointers into
- * runtime-owned storage: valid for the life of the process, never freed by
- * the caller.
+ * name / description / kind / device_id / device_uuid are borrowed pointers
+ * into runtime-owned storage: valid for the life of the process, never freed
+ * by the caller.
  *
  * kind is the library's vendor classification, one of: "cpu", "accel" (a
  * host-memory accelerator such as BLAS/AMX), "metal", "vulkan", "cuda",
@@ -979,6 +984,12 @@ typedef enum {
  * device_id is a stable hardware identifier when the backend reports one
  * (for PCI devices the lower-case bus id "domain:bus:device.function", e.g.
  * "0000:c1:00.0"), or NULL when unknown (e.g. Metal).
+ *
+ * device_uuid is the device's UUID as lower-case 8-4-4-4-12 hex, as
+ * `vulkaninfo` prints it, or NULL when unknown (Vulkan and CUDA report one).
+ * It is not guaranteed unique, and some drivers (Mesa, Intel) derive it from
+ * the PCI location. To find a saved device again, match device_uuid, then
+ * device_id, and compare kind.
  *
  * memory_total is the device's reported capacity in bytes. memory_free is a
  * SNAPSHOT of available bytes at the moment this struct was filled; it goes
@@ -998,6 +1009,7 @@ struct transcribe_device_info {
     uint64_t               memory_total; /* reported capacity in bytes, or 0 */
     uint64_t               memory_free;  /* available bytes snapshot, or 0 */
     transcribe_device_type device_type;  /* CPU/GPU/IGPU/ACCEL axis */
+    const char *           device_uuid;  /* device UUID (8-4-4-4-12 hex) or NULL */
 };
 
 TRANSCRIBE_API void transcribe_device_info_init(struct transcribe_device_info * p);
@@ -1075,8 +1087,9 @@ TRANSCRIBE_API transcribe_device_t transcribe_model_device(const struct transcri
  *          selected as a primary. Invalid, foreign, or mismatched handles are
  *          rejected with TRANSCRIBE_ERR_INVALID_ARG.
  *
- *          Handles are process-local. Persist device_id (when available), then
- *          enumerate and resolve a fresh handle in each process.
+ *          Handles are process-local. Persist device_uuid or device_id (when
+ *          available), then enumerate and resolve a fresh handle in each
+ *          process.
  *
  * no_mmap: false (the default) memory-maps the model file and serves the
  *          weights straight from it wherever the primary device can use host
@@ -1101,12 +1114,18 @@ TRANSCRIBE_API transcribe_device_t transcribe_model_device(const struct transcri
  *
  *          Setting the TRANSCRIBE_NO_MMAP environment variable (to anything
  *          but "0") forces no_mmap for every load in the process.
+ *
+ * metadata_only: reads only the GGUF header; info calls answer as after a full
+ *          load, session inits refuse it (INVALID_ARG). A legacy .bin must be
+ *          complete (tensor table checked, bytes not read). Uses former
+ *          padding: initialise with transcribe_model_load_params_init.
  */
 struct transcribe_model_load_params {
     uint64_t                   struct_size;
     transcribe_backend_request backend;
     transcribe_device_t        device;
     bool                       no_mmap;
+    bool                       metadata_only;
 };
 
 TRANSCRIBE_API void transcribe_model_load_params_init(struct transcribe_model_load_params * params);
@@ -1215,6 +1234,13 @@ TRANSCRIBE_API void transcribe_session_params_init(struct transcribe_session_par
  *
  * language:        source language hint as a BCP-47-ish short code, or
  *                  NULL to autodetect (only if the model supports it).
+ *                  When the model advertises languages, the hint must be
+ *                  one of them or an alias the family accepts without
+ *                  advertising (region forms of an advertised code, e.g.
+ *                  "en-US" for "en", or "auto" on models with an explicit
+ *                  language-agnostic mode, equivalent to NULL there);
+ *                  anything else fails with
+ *                  TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE.
  *
  * target_language: target language for translation tasks, or NULL.
  *
@@ -1351,9 +1377,14 @@ struct transcribe_capabilities {
      * support and what data does it expose for them."
      *
      *   supports_language_detect: gates the languages[] array's role.
-     *     False means the autodetect path is unavailable; the listed
-     *     languages (if any) are still the model's supported set when
-     *     the caller passes a hint via transcribe_run_params::language.
+     *     True means the model transcribes any listed language without
+     *     a hint (language NULL). It does not promise that
+     *     transcribe_detected_language reports the language: families
+     *     that detect implicitly (parakeet v3, nemotron-labs-unified)
+     *     leave it empty. False means the autodetect path is
+     *     unavailable; the listed languages (if any) are still the
+     *     model's supported set when the caller passes a hint via
+     *     transcribe_run_params::language.
      *
      *   supports_translate: gates TRANSCRIBE_TASK_TRANSLATE on
      *     transcribe_run_params, plus the meaning of
@@ -1458,6 +1489,7 @@ typedef enum {
     TRANSCRIBE_ROLE_DIARIZE = 1u << 1,
     TRANSCRIBE_ROLE_LANGID  = 1u << 2,
     TRANSCRIBE_ROLE_VAD     = 1u << 3,
+    TRANSCRIBE_ROLE_TURN    = 1u << 4,
 } transcribe_role;
 
 /*
@@ -2604,8 +2636,9 @@ TRANSCRIBE_API int                       transcribe_n_tokens(const struct transc
  *   - the caller passed an explicit `params->language` hint (the
  *     library does not echo hints back through this field; callers
  *     already know what they asked for), or
- *   - the model does not support language detection (English-only
- *     Whispers, families without an LID head), or
+ *   - the model does not report a detected language (English-only
+ *     Whispers, families without an LID head or language tags, even
+ *     when supports_language_detect is true), or
  *   - the family's LID head produced a non-language sentinel for this
  *     audio (e.g. SenseVoice's <|nospeech|>).
  *

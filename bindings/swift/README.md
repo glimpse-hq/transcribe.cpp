@@ -106,7 +106,7 @@ Runnable examples live in
 
 ## Diarization
 
-A model's `roles` say what it serves (`.asr`, `.diarize`, `.langId`, `.vad`). Diarization models
+A model's `roles` say what it serves (`.asr`, `.diarize`, `.langId`, `.vad`, `.turn`). Diarization models
 such as Sortformer (DIARIZE only) return speaker turns from a `DiarizeSession`:
 
 ```swift
@@ -115,6 +115,25 @@ let turns = try model.diarizeSession().run(
     pcm, options: DiarizeOptions(family: .sortformer(.init(preset: .veryHighLatency))))
 for t in turns { print(t.speakerId, t.t0Ms, t.t1Ms) }
 ```
+
+When `diarizeInfo.supportsStreaming`, `stream(options:)` takes live audio in
+pieces of any size: each `feed` returns every turn so far and `processedMs` (a
+turn ending there is still in progress), and `flush` closes the open turns
+with the same result as `run` (`docs/diarize.md`). Pass `.lowLatency` for
+live use; the default is the model's offline operating point.
+
+```swift
+let diarizer = try model.diarizeSession()
+let stream = try diarizer.stream(
+    options: DiarizeOptions(family: .sortformer(.init(preset: .lowLatency))))  // ~1 s behind
+for piece in microphone() {                      // [Float], 16 kHz mono
+    let update = try stream.feed(piece)
+    let speaking = update.segments.filter { $0.t1Ms == update.processedMs }
+}
+let turns = try stream.flush().segments
+```
+
+`reset()` (or releasing the stream) ends the stream and drops its pending audio.
 
 `capabilities` and `session()` throw `.unsupportedRole` on a model without `.asr`.
 
@@ -155,6 +174,34 @@ for chunk in micChunks {
 try vad.streamFlush()
 ```
 
+## End-of-turn detection
+
+Turn models (`.turn`) say whether the speaker has finished talking. Every turn
+model scores a clip with `TurnSession.run`: `p` is the probability that the turn
+has ended at the end of the audio and `ended` is `p >= threshold` (`nil` uses
+`turnInfo.threshold`, the model's cut-off). Streaming models
+(`turnInfo.frameSamples > 0`, e.g. SAVA) also take `streamFeed` /
+`streamFlush`, which return a turn probability per completed frame from
+`firstFrame` and, when `turnInfo.hasSpeech`, speech probabilities from
+`speechFirstFrame` (they may trail the turn ones). Clip-only models (Smart
+Turn) throw `.notImplemented` from the stream calls.
+
+```swift
+let model = try Model(path: "smart-turn-v3.2-Q8_0.gguf")
+let turn = try model.turnSession()
+if try turn.run(turnPcm).ended { /* answer */ }
+
+let sava = try Model(path: "sava-Q8_0.gguf")
+let t = try sava.turnSession()
+for chunk in micChunks {
+    let r = try t.streamFeed(chunk)
+    // r.probs[i] scores frame r.firstFrame + i; r.speechProbs[i] frame r.speechFirstFrame + i
+}
+
+// Many users on one model: one compute, one result per session.
+let results = try TurnSession.streamFeedBatch([(userA, chunkA), (userB, chunkB)])
+```
+
 ## Backends
 
 Backends are compiled into the xcframework per Apple slice:
@@ -169,7 +216,9 @@ Backends are compiled into the xcframework per Apple slice:
 Request a backend policy with `ModelOptions(backend:)`; probe availability with
 `Transcribe.backendAvailable(_:)`. For exact selection, pass an entry from
 `Transcribe.devices()` to `ModelOptions(device:)`; exact selection never falls
-back to another primary device.
+back to another primary device. A `Device` is process-local: to find it again
+in another process, save its `deviceUuid` or `deviceId` when it has one (Metal
+reports neither), else `kind` + `name` + `description`.
 
 On the CPU and on Metal, model weights are memory-mapped from the file: they
 are served from the page cache, which the OS can reclaim, and do not count
@@ -205,8 +254,9 @@ token.cancel()
 The active `run`, `runBatch`, or stream feed throws `TranscribeError.aborted`
 with any partial transcript preserved. Async `run`/`runBatch` also bridge Swift
 task cancellation when no custom token is installed. Role sessions
-(`DiarizeSession`, `LangIdSession`, `VadSession`, including a VAD stream feed)
-take a token the same way.
+(`DiarizeSession`, `LangIdSession`, `VadSession`, `TurnSession`, including a
+diarize, VAD or turn stream feed or flush) take a token the same way; an
+aborted diarize stream feed or flush ends that stream.
 
 ## C, Objective-C, and C++
 

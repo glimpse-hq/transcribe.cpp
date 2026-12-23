@@ -1,12 +1,12 @@
-// arch/nemotron3_diar/nemotron3_diar.h - Nemotron-3 Diarization (Streaming
-// Sortformer v3) internal model and context types. An `encoder-diarizer`:
-// 8-frame mel stacking -> 31 pre-LN RoPE Transformer layers -> 512->192
-// projection -> sub-pixel upsampling back to the 10 ms mel rate -> 8-way
-// speaker head. No tokenizer, no text: the product is a T x 8 per-frame
-// speaker-activity probability matrix, streamed chunk by chunk through an
-// Arrival-Order Speaker Cache (AOSC) + FIFO of embedder outputs.
+// arch/nemotron3_diar/nemotron3_diar.h - Nemotron-3-Diarization internal
+// model / session types. An `encoder-diarizer` in the Streaming Sortformer
+// lineage: feature stacking x8 -> 31-layer pre-LN RoPE Transformer over the
+// [speaker cache | FIFO | chunk] concat -> encoder_proj -> x8 subpixel
+// upsampler -> sigmoid head, producing T x 8 speaker activity at 10 ms. No
+// tokenizer, no decoder, no text.
 //
-// Reference: HF Transformers Nemotron3DiarizationForAudioFrameClassification.
+// DIARIZE role, run and push-audio stream: both drive NeMo's sync streaming
+// loop (per-chunk step in model.cpp, AOSC/FIFO host state in stream.cpp).
 
 #pragma once
 
@@ -14,206 +14,159 @@
 #include "transcribe-diarize.h"
 #include "transcribe-mel.h"
 #include "transcribe-model.h"
-#include "transcribe/sortformer.h"  // shared public preset enum + diarize exts
+#include "transcribe/nemotron3_diar.h"
+#include "weights.h"
 
 #include <cstdint>
 #include <optional>
 #include <vector>
 
-struct gguf_context;
 struct ggml_context;
-struct ggml_tensor;
 struct ggml_backend_buffer;
 typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
 
 namespace transcribe::nemotron3_diar {
 
-struct HParams {
-    int32_t max_speakers       = 8;
-    int32_t frame_hop          = 160;  // samples per output (mel) frame
-    int32_t subsampling_factor = 8;    // mel frames per encoder frame
+struct Nemotron3DiarModel final : public transcribe_model {
+    Nemotron3DiarHParams hparams;
+    Nemotron3DiarWeights weights;
 
-    int32_t n_layers   = 0;
-    int32_t d_model    = 0;
-    int32_t n_heads    = 0;
-    int32_t d_ff       = 0;
-    float   rope_theta = 10000.0f;
-    int32_t head_d     = 0;  // classifier / upsampler width
+    ggml_context *          ctx_meta = nullptr;
+    transcribe::BackendPlan plan;
+    ggml_backend_buffer_t   backend_buffer = nullptr;
 
-    int32_t fe_num_mels     = 0;
-    int32_t fe_sample_rate  = 0;
-    int32_t fe_n_fft        = 0;
-    int32_t fe_win_length   = 0;
-    int32_t fe_hop_length   = 0;
-    float   fe_pre_emphasis = 0.0f;
+    // F32 copies of the BF16 / F16 matmul weights (CPU default; see load()),
+    // so every matmul runs with F32 activations like the fp32-compute
+    // reference. The original tensors stay resident in backend_buffer.
+    ggml_context *        f32_ctx    = nullptr;
+    ggml_backend_buffer_t f32_buffer = nullptr;
 
-    // Offline-mode chunk geometry (checkpoint defaults).
-    int32_t offline_chunk_len              = 0;
-    int32_t offline_right_context          = 0;
-    int32_t offline_fifo_len               = 0;
-    int32_t offline_spkcache_update_period = 0;
+    // Tensors rebuilt from an older GGUF layout (compat.h).
+    ggml_context *        compat_ctx    = nullptr;
+    ggml_backend_buffer_t compat_buffer = nullptr;
 
-    // Streaming-mode FIFO geometry and the speaker-cache policy.
-    int32_t stream_fifo_len               = 0;
-    int32_t stream_spkcache_update_period = 0;
-    int32_t spkcache_len                  = 0;
-    int32_t sil_frames_per_spk            = 0;
-    float   pred_score_threshold          = 0.0f;
-    float   latest_frames_score_boost     = 0.0f;
-    float   strong_boost_rate             = 0.0f;
-    float   weak_boost_rate               = 0.0f;
-    float   min_pos_scores_rate           = 0.0f;
+    // Host copy of the learned AOSC silence embedding (compress runs on host).
+    std::vector<float> sil_emb_host;
 
-    int32_t head_dim() const { return n_heads > 0 ? d_model / n_heads : 0; }
-};
+    // Encoder self-attention via ggml_flash_attn_ext (no mask); see load_weights().
+    bool use_flash = false;
 
-struct Block {
-    ggml_tensor * norm_attn_w = nullptr;
-    ggml_tensor * norm_attn_b = nullptr;
-    ggml_tensor * q_w         = nullptr;
-    ggml_tensor * k_w         = nullptr;
-    ggml_tensor * v_w         = nullptr;
-    ggml_tensor * out_w       = nullptr;
-    ggml_tensor * out_b       = nullptr;
-    ggml_tensor * norm_ff_w   = nullptr;
-    ggml_tensor * norm_ff_b   = nullptr;
-    ggml_tensor * ff_in_w     = nullptr;
-    ggml_tensor * ff_in_b     = nullptr;
-    ggml_tensor * ff_out_w    = nullptr;
-    ggml_tensor * ff_out_b    = nullptr;
-};
-
-struct Weights {
-    ggml_tensor *      embed_w   = nullptr;  // [n_mels * sub, d_model], no bias
-    ggml_tensor *      norm_in_w = nullptr;
-    ggml_tensor *      norm_in_b = nullptr;
-    std::vector<Block> blocks;
-    ggml_tensor *      norm_out_w = nullptr;
-    ggml_tensor *      norm_out_b = nullptr;
-    ggml_tensor *      proj_w     = nullptr;                        // [d_model, head_d]
-    ggml_tensor *      proj_b     = nullptr;
-    ggml_tensor *      up_w[3]    = { nullptr, nullptr, nullptr };  // [head_d, head_d * sub] per conv tap
-    ggml_tensor *      up_b       = nullptr;                        // [head_d * sub]
-    ggml_tensor *      dense_w    = nullptr;
-    ggml_tensor *      dense_b    = nullptr;
-    ggml_tensor *      out_w      = nullptr;  // [head_d, max_speakers]
-    ggml_tensor *      out_b      = nullptr;
-    ggml_tensor *      silence    = nullptr;  // [d_model]
-};
-
-transcribe_status read_hparams(const gguf_context * gguf, HParams & hp);
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w);
-
-void apply_family_invariants(transcribe_model & model);
-
-struct Model final : public transcribe_model {
-    HParams                                hparams;
-    Weights                                weights;
-    std::vector<float>                     silence_host;  // [d_model], read once at load
-    ggml_context *                         ctx_meta = nullptr;
-    transcribe::BackendPlan                plan;
-    ggml_backend_buffer_t                  backend_buffer = nullptr;
     std::optional<transcribe::MelFrontend> mel;
 
-    Model() = default;
-    ~Model() override;
+    Nemotron3DiarModel() = default;
+    ~Nemotron3DiarModel() override;
 
     const transcribe::Tokenizer * tokenizer() const override { return nullptr; }
 };
 
-// Chunk geometry of one run, in 80 ms encoder frames.
+// Streaming operating point. Lengths in 80 ms encoder frames.
 struct StreamParams {
-    int chunk_len              = 0;
-    int right_context          = 0;
-    int fifo_len               = 0;
-    int spkcache_update_period = 0;
-    int spkcache_len           = 0;
+    int   chunk_len                   = 340;
+    int   chunk_left_context          = 0;
+    int   chunk_right_context         = 40;
+    int   fifo_len                    = 40;
+    int   spkcache_len                = 264;
+    int   spkcache_update_period      = 300;
+    int   spkcache_sil_frames_per_spk = 1;
+    float pred_score_threshold        = 0.25f;
+    float scores_boost_latest         = 0.05f;
+    float strong_boost_rate           = 0.75f;
+    float weak_boost_rate             = 1.5f;
+    float min_pos_scores_rate         = 0.5f;
+    int   max_index                   = 99999;
 };
 
-// Resolve the operating point: GGUF offline geometry < public preset <
-// TRANSCRIBE_NEMOTRON3_DIAR_PRESET env (validation hook, adds `small`).
-// Returns false for a preset this family has no validated geometry for.
-bool resolve_stream_params(const HParams & hp, transcribe_sortformer_preset preset, StreamParams & out);
+// Resolve the operating point, lowest to highest precedence: GGUF-shipped
+// default < public preset (DEFAULT keeps the GGUF cfg) <
+// TRANSCRIBE_NEMOTRON3_DIAR_PRESET env (card names + "small"; validation
+// hook). Defined in stream.cpp.
+StreamParams resolve_stream_params(const Nemotron3DiarHParams & hp, transcribe_nemotron3_diar_preset preset);
 
-// Host AOSC speaker cache + FIFO over embedder outputs, a port of HF
-// Nemotron3DiarizationSpeakerCache (batch 1). Embeddings are row-major
-// [n_frames, d_model]; cache probs are [n_frames, n_spk] at the encoder rate.
-struct SpeakerCache {
-    std::vector<float> embeds;  // [cache_n * D]
-    std::vector<float> probs;   // [cache_n * S]
-    std::vector<float> fifo;    // [fifo_n * D]
-    int                cache_n    = 0;
-    int                fifo_n     = 0;
+// True when `preset` (read raw, see transcribe::enum_field_raw) is a valid
+// transcribe_nemotron3_diar_preset value.
+bool preset_is_valid(int preset);
+
+// Host-side AOSC speaker cache + FIFO (NeMo StreamingSortformerState, sync,
+// batch 1). Embeddings row-major [n, emb_dim] (512-dim pre_encode outputs);
+// preds row-major [n, n_spk] at 80 ms.
+struct StreamState {
+    std::vector<float> spkcache;
+    std::vector<float> spkcache_preds;
+    int                spkcache_n = 0;
     bool               compressed = false;
+    std::vector<float> fifo;
+    std::vector<float> fifo_preds;
+    int                fifo_n         = 0;
+    int                compress_count = 0;
+
+    // Chunk outputs at 10 ms not yet handed out, row-major [*, n_spk];
+    // total_n counts every frame produced.
+    std::vector<float> total_preds;
+    int                total_n = 0;
 
     void reset() {
-        embeds.clear();
-        probs.clear();
-        fifo.clear();
-        cache_n    = 0;
-        fifo_n     = 0;
+        spkcache.clear();
+        spkcache_preds.clear();
+        spkcache_n = 0;
         compressed = false;
+        fifo.clear();
+        fifo_preds.clear();
+        fifo_n         = 0;
+        compress_count = 0;
+        total_preds.clear();
+        total_n = 0;
     }
 };
 
-// Push one processed chunk. `input` is the step's encoder input [cache |
-// fifo | chunk | lookahead] ([n_input, D]); `logits` are the step's
-// classifier logits at the mel rate ([n_input * sub, S]). Input frames at or
-// past `n_valid` are padding: their speaker probabilities count as zero.
-void update_speaker_cache(SpeakerCache &             sc,
-                          const HParams &            hp,
-                          const StreamParams &       p,
-                          const std::vector<float> & silence,
-                          const float *              input,
-                          int                        n_input,
-                          int                        n_valid,
-                          const float *              logits,
-                          int                        n_chunk);
+// NeMo streaming_update (sync branch, use_learnable_sil_emb=True). preds80 is
+// the x8 average-pooled prediction over the whole [spkcache|fifo|chunk]
+// concat ([T_concat, n_spk]); chunk_embs is the chunk's pre_encode output
+// ([T_diar, emb_dim]). Does NOT touch total_preds (the caller appends the
+// 10 ms chunk slice). Defined in stream.cpp.
+void streaming_update(StreamState &              st,
+                      const StreamParams &       p,
+                      int                        n_spk,
+                      int                        emb_dim,
+                      const std::vector<float> & chunk_embs,
+                      int                        T_diar,
+                      const std::vector<float> & preds80,
+                      int                        lc,
+                      int                        rc,
+                      const std::vector<float> & sil_emb);
 
-// Push-audio stream state (transcribe_diarize_stream_*). Frame and sample indices
-// count from stream begin. Each stage only runs on input that can no longer
-// change, so the stream reproduces the batch run at the same preset.
-struct LiveState {
-    StreamParams       params;
-    std::vector<float> pcm;  // received samples from pcm_base on
-    int64_t            pcm_base   = 0;
-    int64_t            n_received = 0;
-    int                n_mel      = 0;  // mel frames computed
-    std::vector<float> mel;             // [.., n_mels] time-major, from frame n_embedded * sub
-    int                n_embedded = 0;  // encoder frames embedded
-    std::vector<float> embeds;          // [.., D] embeddings from encoder frame next_chunk
-    int                next_chunk = 0;  // first encoder frame of the next chunk
-    int                n_scanned  = 0;  // output frames turned into rows
-    std::vector<int>   open_start;      // per speaker: first frame of the open run, or -1
-    std::vector<std::vector<transcribe::SpeakerSegmentEntry>> closed;  // per speaker
+// Per-recording streaming run: operating point, cache state, pending mel.
+struct Utterance {
+    StreamParams P;
+    StreamState  st;
 
-    void reset() {
-        params = {};
-        pcm.clear();
-        pcm_base   = 0;
-        n_received = 0;
-        n_mel      = 0;
-        mel.clear();
-        n_embedded = 0;
-        embeds.clear();
-        next_chunk = 0;
-        n_scanned  = 0;
-        open_start.clear();
-        closed.clear();
-    }
+    // Mel frames not yet consumed, time-major [n, n_mels], starting at
+    // global mel frame `mel_base`.
+    std::vector<float> mel_tm;
+    int64_t            mel_base   = 0;
+    int64_t            mel_frames = 0;  // mel frames known so far
+    int64_t            stt        = 0;  // next chunk start (global mel frame)
+    int                chunk_idx  = 0;
 };
 
-struct Session final : public transcribe_diarize_session {
-    std::vector<float> mel_buf;
-    std::vector<float> embeds_host;  // [T_enc * D] embedder output for the whole clip
-    std::vector<float> input_host;   // [n_input * D] per-step encoder input
-    std::vector<float> logits_host;  // [n_input * sub * S] per-step logits
-    std::vector<float> probs;        // [T_mel * S] accumulated output
-    SpeakerCache       cache;
-    LiveState          live;
+struct Nemotron3DiarSession final : public transcribe_diarize_session {
+    std::vector<float>   mel_buf;      // row-major [n_mels, n_frames]
+    std::vector<float>   step_prev;    // [S+F, emb_dim] graph input
+    std::vector<float>   step_mel;     // [T_diar, sub*n_mels] graph input
+    std::vector<float>   step_embs;    // [T_diar, emb_dim] readback
+    std::vector<float>   step_hi;      // [8*T_concat, n_spk] readback
+    std::vector<float>   step_pooled;  // [T_concat, n_spk]
+    std::vector<int32_t> positions;
+    Utterance            utt;
 
-    Session() = default;
-    ~Session() override;
+    // Push-audio: PCM not yet turned into mel, from sample pcm_tail_base.
+    std::vector<float> pcm_tail;
+    int64_t            pcm_tail_base = 0;
+    int64_t            pcm_received  = 0;
+    std::vector<float> seg_mel;
+    std::vector<float> dump_probs;  // whole-stream diar.probs, only while dumping
+
+    Nemotron3DiarSession() = default;
+    ~Nemotron3DiarSession() override;
 };
 
 }  // namespace transcribe::nemotron3_diar
